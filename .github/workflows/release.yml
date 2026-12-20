@@ -1,0 +1,94 @@
+# Builds and publishes a GitHub Release whenever a version tag is pushed:
+#
+#   git tag v0.1.0 && git push origin v0.1.0
+#
+# Static musl build so the binary runs on any Linux x86_64 without glibc drift.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Assert tag matches crate version
+        run: |
+          set -euo pipefail
+          crate_version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [ "${GITHUB_REF_NAME}" != "v${crate_version}" ]; then
+            echo "tag ${GITHUB_REF_NAME} != crate version v${crate_version} — bump Cargo.toml or retag" >&2
+            exit 1
+          fi
+
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+
+      - name: Test
+        run: cargo test --release --locked
+
+      - name: Build (static musl)
+        run: cargo build --release --locked --target x86_64-unknown-linux-musl
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          bin=target/x86_64-unknown-linux-musl/release/tinyatb
+          strip "$bin"
+          program_headers=$(readelf -l "$bin")
+          dynamic_section=$(readelf -d "$bin")
+          if ! grep -q 'LOAD' <<<"$program_headers"; then
+            echo "no LOAD program headers — not a readable ELF" >&2
+            exit 1
+          fi
+          if grep -q 'INTERP' <<<"$program_headers"; then
+            echo "release binary has a program interpreter (dynamically linked)" >&2
+            exit 1
+          fi
+          if grep -q 'NEEDED' <<<"$dynamic_section"; then
+            echo "release binary declares dynamic dependencies" >&2
+            exit 1
+          fi
+          name="tinyatb-${GITHUB_REF_NAME}-x86_64-linux-musl"
+          mkdir "$name"
+          cp "$bin" README.md LICENSE "$name/"
+          tar czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-artifacts
+          path: |
+            tinyatb-*.tar.gz
+            tinyatb-*.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: release-artifacts
+
+      - uses: softprops/action-gh-release@5be0e66d93ac7ed76da52eca8bb058f665c3a5fe
+        with:
+          files: |
+            tinyatb-*.tar.gz
+            tinyatb-*.tar.gz.sha256
+          generate_release_notes: true

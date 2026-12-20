@@ -1,0 +1,9 @@
+/target
+/tmp
+/.worktrees
+/exp
+/.agents/
+/.claude/
+/.codex/
+__pycache__/
+*.pyc

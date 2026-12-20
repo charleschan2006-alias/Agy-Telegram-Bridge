@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "bridgeCommand": "tinyatb",
+  "events": "thread_waiting,thread_completed",
+  "telegram": {
+    "botToken": "123456789:REPLACE_WITH_BOT_TOKEN",
+    "chatId": "123456789",
+    "allowedUserId": "123456789"
+  },
+  "agy": {
+    "executionMode": "dangerouslySkipPermissions",
+    "model": null,
+    "sessionScanLimit": 50,
+    "approvalTools": [],
+    "headlessApprovalTools": [
+      "run_command",
+      "write_file",
+      "edit_file",
+      "send_command_input",
+      "delete_file",
+      "delete_directory",
+      "edit_notebook",
+      "execute_notebook"
+    ],
+    "approvalTimeoutSeconds": 300
+  },
+  "projects": [
+    {
+      "id": "example",
+      "label": "Example Project",
+      "cwd": "/home/user/projects/example",
+      "aliases": ["ex"]
+    }
+  ]
+}
