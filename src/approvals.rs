@@ -600,6 +600,26 @@ pub(crate) fn run_question_gate<R: Read>(reader: &mut R, now: u64) -> Result<Val
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty());
 
+    let xtest_terminal = (!is_headless
+        && session_window == SessionWindow::Window
+        && xinput_listener_healthy(now)
+        && crate::xtest_dialog::xtest_environment_ready())
+    .then(crate::agy::session_terminal)
+    .flatten();
+    if let Some(terminal) = xtest_terminal {
+        return release_xtest_question_batch(
+            &conn,
+            &telegram.chat_id,
+            &thread_id,
+            extract_tool_call_id(&payload).as_deref(),
+            &questions,
+            cwd,
+            session_window,
+            &terminal,
+            now,
+        );
+    }
+
     if questions.len() > 1 {
         return run_held_question_batch(
             &conn,
@@ -1799,6 +1819,398 @@ pub(crate) fn tool_call_summary(tool_name: &str, tool_input: Option<&Value>) -> 
     }
 }
 
+pub(crate) const INPUT_LISTENER_FILE: &str = "input-listener.json";
+pub(crate) const INPUT_ACTIVITY_FILE: &str = "input-activity.json";
+const INPUT_LISTENER_MAX_STALE_MS: u64 = 15_000;
+
+/// True when the daemon's XInput2 physical-keyboard listener has written a
+/// fresh heartbeat recently.
+pub(crate) fn xinput_listener_healthy(now_ms: u64) -> bool {
+    #[cfg(test)]
+    if let Ok(raw) = std::env::var("TINYATB_TEST_LOCAL_INPUT") {
+        return raw != "dead";
+    }
+    let Ok(dir) = crate::state::state_dir_path() else {
+        return false;
+    };
+    let Ok(raw) = std::fs::read_to_string(dir.join(INPUT_LISTENER_FILE)) else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let Some(alive_at) = v.get("aliveAtMs").and_then(Value::as_u64) else {
+        return false;
+    };
+    now_ms.saturating_sub(alive_at) <= INPUT_LISTENER_MAX_STALE_MS
+}
+
+/// Has a physical key been pressed on the X11 desktop at or after `since_ms`?
+///
+/// Returns:
+/// - `Some(false)`: listener was continuously up since `<= since_ms`, its
+///   heartbeat is fresh, and no physical key was pressed at or after `since_ms`.
+/// - `Some(true)`: a physical key was pressed at or after `since_ms`.
+/// - `None`: listener unavailable, stale, or restarted after `since_ms`
+///   (`电脑优先` treats `None` conservatively as not provably untouched).
+pub(crate) fn local_input_since(since_ms: u64) -> Option<bool> {
+    #[cfg(test)]
+    if let Ok(raw) = std::env::var("TINYATB_TEST_LOCAL_INPUT") {
+        return match raw.as_str() {
+            "clean" => Some(false),
+            "touched" => Some(true),
+            "dead" => None,
+            _ => raw
+                .strip_prefix("at:")
+                .and_then(|s| s.parse::<u64>().ok())
+                .map(|at| at >= since_ms),
+        };
+    }
+    let now_ms = crate::now_millis().ok()?;
+    let dir = crate::state::state_dir_path().ok()?;
+    let hb_raw = std::fs::read_to_string(dir.join(INPUT_LISTENER_FILE)).ok()?;
+    let hb: Value = serde_json::from_str(&hb_raw).ok()?;
+    let alive_at = hb.get("aliveAtMs").and_then(Value::as_u64)?;
+    let up_since = hb.get("upSinceMs").and_then(Value::as_u64)?;
+    if now_ms.saturating_sub(alive_at) > INPUT_LISTENER_MAX_STALE_MS || up_since > since_ms {
+        return None;
+    }
+    let act_path = dir.join(INPUT_ACTIVITY_FILE);
+    if !act_path.exists() {
+        return Some(false);
+    }
+    let act_raw = std::fs::read_to_string(&act_path).ok()?;
+    let act: Value = serde_json::from_str(&act_raw).ok()?;
+    let last_at = act.get("lastInputAtMs").and_then(Value::as_u64)?;
+    Some(last_at >= since_ms)
+}
+
+fn transcript_mtime_ms(thread_id: &str) -> Option<u64> {
+    let info = crate::agy::find_session_file(thread_id).ok()??;
+    let modified = std::fs::metadata(info.path).ok()?.modified().ok()?;
+    let dur = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(dur.as_millis() as u64)
+}
+
+/// True when a reopened XTEST question's conversation wrote to its transcript
+/// after the unconfirmed sweep's quiet proof — meaning the session already
+/// moved on and retyping would hit a later prompt.
+pub(crate) fn reopened_session_moved(
+    conn: &rusqlite::Connection,
+    question_id: &str,
+    thread_id: &str,
+) -> bool {
+    let Ok(Some(proof_ms)) = crate::state::reopened_quiet_proof(conn, question_id) else {
+        return false;
+    };
+    transcript_mtime_ms(thread_id).is_some_and(|mtime| mtime > proof_ms.saturating_add(1_000))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn release_xtest_question_batch(
+    conn: &rusqlite::Connection,
+    chat_id: &str,
+    thread_id: &str,
+    tool_call_id: Option<&str>,
+    questions: &[ParsedQuestion],
+    cwd: Option<&str>,
+    session_window: SessionWindow,
+    terminal: &crate::agy::SessionTerminal,
+    now: u64,
+) -> Result<Value> {
+    let total = questions.len();
+    let batch_id = match tool_call_id {
+        Some(id) if !id.is_empty() => id.to_string(),
+        _ => format!("batch-{}", generate_session_uuid()?.replace('-', "")),
+    };
+    let expires_at = now + WINDOWLESS_APPROVAL_WAIT.as_millis() as u64;
+    let mut question_ids = Vec::with_capacity(total);
+
+    let tx = conn.unchecked_transaction()?;
+    for (seq, q) in questions.iter().enumerate() {
+        let qid = format!("q{}", generate_session_uuid()?.replace('-', ""));
+        crate::state::create_pending_question(
+            &tx,
+            &qid,
+            thread_id,
+            &q.question_display,
+            &q.options,
+            q.multi_select,
+            now,
+            expires_at,
+        )?;
+        crate::state::set_question_batch(&tx, &qid, &batch_id, seq, total)?;
+        crate::state::mark_question_xtest_window(&tx, &qid, 0, terminal)?;
+        let display = if total > 1 {
+            format!("【第 {}/{total} 问】{}", seq + 1, q.question_display)
+        } else {
+            q.question_display.clone()
+        };
+        let event = build_question_outbound_event(
+            &tx,
+            chat_id,
+            thread_id,
+            &qid,
+            &display,
+            &q.options,
+            q.multi_select,
+            cwd,
+            session_window,
+            now,
+        )?;
+        enqueue_outbound_event(&tx, &event, now, "bridge")?;
+        question_ids.push(qid);
+    }
+    let _ = crate::state::settle_stale_native_questions(&tx, thread_id, &batch_id, now)?;
+    if total > 1 {
+        let anchor_id = &question_ids[0];
+        let submit_body = format!(
+            "📋 以上共 {total} 道题（终端弹窗与手机同步开启，谁先答算谁的）：全部作答后自动提交；若只想答一部分，选好后点下方「📨 提交已答的」。"
+        );
+        let submit_ev = batch_submit_event(
+            &tx,
+            chat_id,
+            thread_id,
+            &batch_id,
+            anchor_id,
+            &submit_body,
+            cwd,
+            &format!("question-batch-submit:{batch_id}"),
+            now,
+        )?;
+        enqueue_outbound_event(&tx, &submit_ev, now, "bridge")?;
+    }
+    tx.commit()?;
+
+    // Return `{}` immediately so `agy`'s native BubbleTea `AskQuestionModel`
+    // renders in the terminal while Telegram pushes the buttons/polls.
+    Ok(no_opinion())
+}
+
+fn parse_native_answers_from_transcript(
+    transcript_path: &str,
+    min_step_idx: Option<u64>,
+    questions: &[ParsedQuestion],
+) -> Vec<(String, String)> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    if transcript_path.trim().is_empty() || questions.is_empty() {
+        return Vec::new();
+    }
+    let Ok(mut file) = std::fs::File::open(transcript_path) else {
+        return Vec::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    let tail_start = meta.len().saturating_sub(65_536);
+    if file.seek(SeekFrom::Start(tail_start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if file.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('{') || !trimmed.contains("A1:") {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if entry.get("type").and_then(Value::as_str) != Some("GENERIC") {
+            continue;
+        }
+        if let Some(min_idx) = min_step_idx {
+            let entry_idx = entry.get("step_index").and_then(Value::as_u64).unwrap_or(0);
+            if entry_idx < min_idx {
+                continue;
+            }
+        }
+        let Some(content) = entry.get("content").and_then(Value::as_str) else {
+            continue;
+        };
+        let mut by_num: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+        for raw_line in content.lines() {
+            let l = raw_line.trim();
+            let Some(rest) = l.strip_prefix('A') else {
+                continue;
+            };
+            let Some((digits, val)) = rest.split_once(':') else {
+                continue;
+            };
+            let Ok(num) = digits.parse::<usize>() else {
+                continue;
+            };
+            if (1..=questions.len()).contains(&num) {
+                let ans = val.trim();
+                let formatted = if ans == "User Skipped" {
+                    "（已跳过）".to_string()
+                } else {
+                    ans.to_string()
+                };
+                by_num.insert(num, formatted);
+            }
+        }
+        if !by_num.is_empty() {
+            let mut pairs = Vec::with_capacity(by_num.len());
+            for (idx, q) in questions.iter().enumerate() {
+                if let Some(ans) = by_num.remove(&(idx + 1)) {
+                    pairs.push((q.question_display.clone(), ans));
+                }
+            }
+            return pairs;
+        }
+    }
+    Vec::new()
+}
+
+/// `PostToolUse(ask_question)` (`tinyatb question-answered-gate`): settles
+/// XTEST-released interactive `ask_question` prompts when `agy`'s native TUI
+/// dialog finishes (whether answered at the PC keyboard or via phone XTEST).
+pub(crate) fn run_question_answered_gate<R: Read>(reader: &mut R, now: u64) -> Result<Value> {
+    let Ok(payload) = read_hook_payload(reader) else {
+        return Ok(no_opinion());
+    };
+    let tool_name = extract_tool_name(&payload);
+    if tool_name != "ask_question" && tool_name != "AskUserQuestion" {
+        return Ok(no_opinion());
+    }
+    let thread_id = extract_root_thread_id(&payload);
+    if thread_id.is_empty() {
+        return Ok(no_opinion());
+    }
+    let db_path = state_db_path()?;
+    if !crate::state::session_has_open_native_question_readonly(&db_path, &thread_id) {
+        return Ok(no_opinion());
+    }
+    let questions = parse_questions_array(&payload);
+    let min_step_idx = payload.get("stepIdx").and_then(Value::as_u64);
+    let transcript_path = payload
+        .get("transcriptPath")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            crate::agy::find_session_file(&thread_id)
+                .ok()
+                .flatten()
+                .map(|info| info.path.display().to_string())
+        });
+    let answers = transcript_path
+        .as_deref()
+        .map(|p| parse_native_answers_from_transcript(p, min_step_idx, &questions))
+        .unwrap_or_default();
+
+    let conn = create_state_db(&db_path)?;
+    let pc_answered = crate::state::waiting_batches_for_thread(&conn, &thread_id, now)?;
+    let _ = crate::state::record_native_answers_from_hook(&conn, &thread_id, &answers, now)?;
+    for anchor in pc_answered {
+        if let Err(err) = crate::telegram::declare_pc_won(&conn, &anchor, &thread_id, now) {
+            eprintln!("tinyatb question-answered-gate: pc-won notice failed: {err:#}");
+        }
+    }
+    Ok(no_opinion())
+}
+
+pub(crate) fn terminal_process_alive(terminal: &crate::agy::SessionTerminal) -> bool {
+    #[cfg(test)]
+    {
+        let _ = terminal;
+        std::env::var("TINYATB_TEST_TERMINAL_DEAD").as_deref() != Ok("1")
+    }
+    #[cfg(not(test))]
+    {
+        crate::agy::process_start_ticks(terminal.pid).as_deref() == Some(terminal.start.as_str())
+    }
+}
+
+/// Daemon sweep: fold open XTEST prompts immediately when a physical key is
+/// pressed on the PC desktop (`电脑优先`), and expire orphan XTEST prompts whose
+/// owning terminal `agy` process has exited without firing `PostToolUse`.
+pub(crate) fn sweep_pc_keyboard_wins(conn: &rusqlite::Connection, now: u64) -> Result<usize> {
+    let live = crate::state::live_batches(conn, now)?;
+    let mut declared = 0usize;
+    for (anchor, thread_id, created_at) in live {
+        let Some(rows) = crate::state::batch_rows(conn, &anchor, now).ok().flatten() else {
+            continue;
+        };
+        if rows.inject_window.is_none() {
+            continue;
+        }
+        if let Some(term) = rows.inject_terminal.as_ref() {
+            if !terminal_process_alive(term) {
+                let _ = crate::state::expire_xtest_batch_for_dead_terminal(
+                    conn,
+                    &rows.batch_id,
+                    &thread_id,
+                    now,
+                )?;
+                declared += 1;
+                continue;
+            }
+        }
+        if matches!(local_input_since(created_at), Some(true)) {
+            crate::telegram::declare_pc_won(conn, &anchor, &thread_id, now)?;
+            declared += 1;
+        }
+    }
+    Ok(declared)
+}
+
+/// Daemon sweep: detect XTEST deliveries that received no `PostToolUse`
+/// confirmation within [`crate::state::UNCONFIRMED_DELIVERY_MS`] (15s), reopen
+/// single-select deliveries when safe, and notify Telegram.
+pub(crate) fn reopen_unconfirmed_deliveries(
+    conn: &rusqlite::Connection,
+    now: u64,
+) -> Result<usize> {
+    let due = crate::state::unconfirmed_xtest_deliveries(
+        conn,
+        now,
+        crate::state::UNCONFIRMED_DELIVERY_MS,
+    )?;
+    let mut handled = 0usize;
+    for found in due {
+        let moved = transcript_mtime_ms(&found.thread_id)
+            .is_some_and(|mtime| mtime > found.typed_at.saturating_add(1_000));
+        let pc_quiet = matches!(
+            local_input_since(
+                found
+                    .typed_at
+                    .saturating_add(crate::state::TYPED_PUBLISH_MS)
+            ),
+            Some(false)
+        );
+        let reopen = found.stamped && !found.multi_select && !moved && pc_quiet;
+        if !crate::state::mark_unconfirmed_delivery(conn, &found, reopen, now)? {
+            continue;
+        }
+        let label = crate::telegram::short_thread_id(&found.thread_id);
+        let detail = if moved {
+            "会话日志显示已继续推进，不再重复补打字。"
+        } else if reopen {
+            "已重新打开手机作答窗口，可再点一次按钮重试，或直接在电脑窗口确认。"
+        } else {
+            "为防重复切换勾选项，未自动重打，请到电脑终端窗口核对后按回车提交。"
+        };
+        let event = json!({
+            "type": "bridge_notice",
+            "threadId": found.thread_id,
+            "observedAt": now,
+            "eventKey": format!("xtest-unconfirmed:{}:{}", found.key, found.delivered_at),
+            "message": format!(
+                "⚠️ 🧵 {label} — 刚才发往终端弹窗「{}」的按键超过 15 秒未收到完成确认。{detail}",
+                crate::telegram::render::trim_for_telegram_line(&found.question, 60)
+            ),
+        });
+        let _ = enqueue_outbound_event(conn, &event, now, "bridge");
+        handled += 1;
+    }
+    Ok(handled)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2012,5 +2424,315 @@ mod tests {
         let body = ev28["lastPreview"].as_str().unwrap();
         assert!(body.contains("28. Candidate-28"), "{body}");
         assert_eq!(resolve_answer("28", &twenty_eight), "Candidate-28");
+    }
+
+    #[test]
+    fn xtest_window_question_releases_to_tui_and_phone_tap_types_then_post_hook_settles() {
+        let _guard = crate::state::test_env_lock();
+        let root = std::env::temp_dir().join(format!(
+            "tinyatb-xtest-e2e-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::env::set_var("TINYATB_STATE_DIR", &root);
+        std::env::remove_var(BRIDGE_TURN_ENV);
+        std::env::set_var("TINYATB_TEST_SESSION_WINDOW", "window");
+        std::env::set_var("TINYATB_TEST_SESSION_TERMINAL", "4242:98765:/dev/pts/9");
+        std::env::set_var("TINYATB_TEST_XTEST_READY", "1");
+        std::env::set_var("TINYATB_TEST_LOCAL_INPUT", "clean");
+        std::env::set_var("TINYATB_TEST_XTEST", "ok");
+        let _ = crate::xtest_dialog::take_recorded_xtest_steps();
+
+        write_daemon_config(&DaemonConfig {
+            version: 1,
+            bridge_command: "tinyatb".into(),
+            events: "thread_waiting,thread_completed".into(),
+            telegram: Some(TelegramConfig {
+                bot_token: "123:tok".into(),
+                chat_id: "456".into(),
+                allowed_user_id: None,
+            }),
+            agy: Some(AgyConfig::default()),
+            projects: vec![],
+        })
+        .unwrap();
+
+        let conn = create_state_db(&state_db_path().unwrap()).unwrap();
+        crate::agy::set_away_mode(&conn, true, 1_000).unwrap();
+
+        let payload = r#"{
+            "conversationId": "conv-xtest-1",
+            "cwd": "/tmp",
+            "toolCall": {
+                "id": "call_xtest_1",
+                "name": "ask_question",
+                "args": {
+                    "questions": [
+                        {
+                            "question": "Pick runtime?",
+                            "options": ["Tokio", "Smol", "Std"],
+                            "is_multi_select": false
+                        },
+                        {
+                            "question": "Pick features?",
+                            "options": ["TLS", "Metrics", "Tracing"],
+                            "is_multi_select": true
+                        }
+                    ]
+                }
+            }
+        }"#;
+        // 1. PreToolUse releases immediately with `{}` so agy's native TUI opens!
+        let pre = run_question_gate(&mut payload.as_bytes(), 2_000).unwrap();
+        assert_eq!(pre, json!({}), "XTEST window gate must release to TUI");
+
+        // Verify both rows were created with `inject_window = Some(0)` and `native_attach = 1`
+        let qids: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT question_id FROM pending_questions
+                     WHERE thread_id = 'conv-xtest-1' ORDER BY batch_seq ASC",
+                )
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(qids.len(), 2);
+
+        // 2. Phone stages Q1 ("Smol", index 1) and submits Q2 checkboxes ([0, 2] -> "TLS, Tracing"),
+        //    which triggers `type_interactive_xtest_batch`!
+        assert!(crate::state::stage_batch_answer(&conn, &qids[0], "Smol", 2_500).unwrap());
+        let rows = crate::state::batch_rows(&conn, &qids[1], 2_550)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows.inject_window, Some(0));
+
+        assert!(crate::state::set_checked_options(&conn, &qids[1], &[0, 2]).unwrap());
+        let (toast, retryable) = crate::telegram::submit_checked(&conn, &qids[1], 3_000).unwrap();
+        assert!(!retryable, "toast={toast}");
+        assert!(
+            toast.contains("已把 2/2 题的答案送进电脑上的终端对话框"),
+            "{toast}"
+        );
+
+        let steps = crate::xtest_dialog::take_recorded_xtest_steps();
+        // Q1 index 1 (`D`), `E` advance to Q2, Q2 `[0, 2]` (`S,D,D,S`), then `enter`!
+        assert!(
+            steps
+                .iter()
+                .any(|s| s == "batch 44377815 tinyatb-mark D,E,S,D,D,S"),
+            "unexpected XTEST steps: {steps:?}"
+        );
+        assert!(
+            steps.iter().any(|s| s == "enter 44377815 tinyatb-mark"),
+            "missing final enter: {steps:?}"
+        );
+        assert_eq!(steps.last().map(String::as_str), Some("pop"));
+
+        // 3. PostToolUse (`question-answered-gate`) reads transcript.jsonl and finalizes!
+        let transcript = root.join("transcript.jsonl");
+        std::fs::write(
+            &transcript,
+            format!(
+                "{}\n{}\n",
+                json!({"step_index": 5, "type": "GENERIC", "content": "A1: OldAnswer\nA2: Old"}),
+                json!({"step_index": 12, "type": "GENERIC", "content": "Created At: now\nA1: Smol\nA2: TLS, Tracing"}),
+            ),
+        )
+        .unwrap();
+        let post_payload = json!({
+            "conversationId": "conv-xtest-1",
+            "stepIdx": 12,
+            "transcriptPath": transcript.display().to_string(),
+            "toolCall": {
+                "id": "call_xtest_1",
+                "name": "ask_question",
+                "args": {
+                    "questions": [
+                        { "question": "Pick runtime?", "options": ["Tokio", "Smol", "Std"], "is_multi_select": false },
+                        { "question": "Pick features?", "options": ["TLS", "Metrics", "Tracing"], "is_multi_select": true }
+                    ]
+                }
+            }
+        })
+        .to_string();
+        let post = run_question_answered_gate(&mut post_payload.as_bytes(), 3_500).unwrap();
+        assert_eq!(post, json!({}));
+        assert_eq!(
+            crate::state::question_answer(&conn, &qids[0])
+                .unwrap()
+                .as_deref(),
+            Some("Smol")
+        );
+        assert_eq!(
+            crate::state::question_answer(&conn, &qids[1])
+                .unwrap()
+                .as_deref(),
+            Some("TLS, Tracing")
+        );
+
+        std::env::remove_var("TINYATB_TEST_SESSION_WINDOW");
+        std::env::remove_var("TINYATB_TEST_SESSION_TERMINAL");
+        std::env::remove_var("TINYATB_TEST_XTEST_READY");
+        std::env::remove_var("TINYATB_TEST_LOCAL_INPUT");
+        std::env::remove_var("TINYATB_TEST_XTEST");
+        std::env::remove_var("TINYATB_STATE_DIR");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pc_physical_keypress_wins_race_and_blocks_phone_xtest() {
+        let _guard = crate::state::test_env_lock();
+        let root = std::env::temp_dir().join(format!(
+            "tinyatb-pc-wins-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::env::set_var("TINYATB_STATE_DIR", &root);
+        std::env::remove_var(BRIDGE_TURN_ENV);
+        std::env::set_var("TINYATB_TEST_SESSION_WINDOW", "window");
+        std::env::set_var("TINYATB_TEST_SESSION_TERMINAL", "4242:98765:/dev/pts/9");
+        std::env::set_var("TINYATB_TEST_XTEST_READY", "1");
+        std::env::set_var("TINYATB_TEST_LOCAL_INPUT", "clean");
+        std::env::set_var("TINYATB_TEST_XTEST", "ok");
+        let _ = crate::xtest_dialog::take_recorded_xtest_steps();
+
+        write_daemon_config(&DaemonConfig {
+            version: 1,
+            bridge_command: "tinyatb".into(),
+            events: "thread_waiting,thread_completed".into(),
+            telegram: Some(TelegramConfig {
+                bot_token: "123:tok".into(),
+                chat_id: "456".into(),
+                allowed_user_id: None,
+            }),
+            agy: Some(AgyConfig::default()),
+            projects: vec![],
+        })
+        .unwrap();
+
+        let conn = create_state_db(&state_db_path().unwrap()).unwrap();
+        crate::agy::set_away_mode(&conn, true, 1_000).unwrap();
+
+        let payload = r#"{
+            "conversationId": "conv-pc-win",
+            "toolCall": {
+                "id": "call_pc_1",
+                "name": "ask_question",
+                "args": {
+                    "questions": [{
+                        "question": "Continue?",
+                        "options": ["Yes", "No"],
+                        "is_multi_select": false
+                    }]
+                }
+            }
+        }"#;
+        assert_eq!(
+            run_question_gate(&mut payload.as_bytes(), 2_000).unwrap(),
+            json!({})
+        );
+        let qid: String = conn
+            .query_row(
+                "SELECT question_id FROM pending_questions WHERE thread_id = 'conv-pc-win'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        // Simulate a physical keypress on the PC after the question opened (`电脑优先`)
+        std::env::set_var("TINYATB_TEST_LOCAL_INPUT", "touched");
+        assert_eq!(sweep_pc_keyboard_wins(&conn, 2_500).unwrap(), 1);
+        assert!(crate::state::batch_pc_won(&conn, &qid).unwrap());
+        assert!(crate::xtest_dialog::take_recorded_xtest_steps().is_empty());
+        // Once PC won, `open_prompts` / `waiting` must immediately report 0 open prompts
+        assert!(crate::state::open_prompts(&conn, 2_600).unwrap().is_empty());
+        assert_eq!(
+            crate::state::list_waiting_from_db_at(&conn, 2_600, None, 10)
+                .unwrap()
+                .summary
+                .count,
+            0
+        );
+
+        // Open a second XTEST question and verify `/back` (`away off`) settles it immediately
+        std::env::set_var("TINYATB_TEST_LOCAL_INPUT", "clean");
+        let payload2 = r#"{
+            "conversationId": "conv-back-settle",
+            "toolCall": {
+                "id": "call_back_2",
+                "name": "ask_question",
+                "args": {
+                    "questions": [{
+                        "question": "Still away?",
+                        "options": ["Yes", "No"],
+                        "is_multi_select": false
+                    }]
+                }
+            }
+        }"#;
+        assert_eq!(
+            run_question_gate(&mut payload2.as_bytes(), 3_000).unwrap(),
+            json!({})
+        );
+        assert_eq!(crate::state::open_prompts(&conn, 3_100).unwrap().len(), 1);
+        crate::agy::set_away_mode(&conn, false, 3_200).unwrap();
+        assert!(
+            crate::state::open_prompts(&conn, 3_300).unwrap().is_empty(),
+            "/back must expire open XTEST questions"
+        );
+
+        // Open a third XTEST question and verify dead terminal process expires it (`retryable = false`)
+        crate::agy::set_away_mode(&conn, true, 4_000).unwrap();
+        let payload3 = r#"{
+            "conversationId": "conv-dead-term",
+            "toolCall": {
+                "id": "call_dead_3",
+                "name": "ask_question",
+                "args": {
+                    "questions": [{
+                        "question": "Dead terminal?",
+                        "options": ["A", "B"],
+                        "is_multi_select": true
+                    }]
+                }
+            }
+        }"#;
+        assert_eq!(
+            run_question_gate(&mut payload3.as_bytes(), 4_100).unwrap(),
+            json!({})
+        );
+        let qid3: String = conn
+            .query_row(
+                "SELECT question_id FROM pending_questions WHERE thread_id = 'conv-dead-term'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        std::env::set_var("TINYATB_TEST_TERMINAL_DEAD", "1");
+        let _ = crate::state::set_checked_options(&conn, &qid3, &[0]).unwrap();
+        let (toast, retryable) = crate::telegram::submit_checked(&conn, &qid3, 4_500).unwrap();
+        assert!(
+            !retryable,
+            "dead terminal must not advertise retry: {toast}"
+        );
+        assert!(crate::state::open_prompts(&conn, 4_600).unwrap().is_empty());
+        std::env::remove_var("TINYATB_TEST_TERMINAL_DEAD");
+
+        std::env::remove_var("TINYATB_TEST_SESSION_WINDOW");
+        std::env::remove_var("TINYATB_TEST_SESSION_TERMINAL");
+        std::env::remove_var("TINYATB_TEST_XTEST_READY");
+        std::env::remove_var("TINYATB_TEST_LOCAL_INPUT");
+        std::env::remove_var("TINYATB_TEST_XTEST");
+        std::env::remove_var("TINYATB_STATE_DIR");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "tinyatb"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Telegram away-mode control for local Google Antigravity (agy) sessions"
 repository = "https://github.com/charleschan2006-alias/Agy-Telegram-Bridge"

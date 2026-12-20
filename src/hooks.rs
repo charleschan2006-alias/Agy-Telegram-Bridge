@@ -21,11 +21,13 @@ pub(crate) const NAMED_HOOK_KEY: &str = "tinyatb";
 pub(crate) const SPOOL_EVENTS: &[&str] = &["SessionStart", "Stop"];
 pub(crate) const PROMPT_CONTEXT_EVENT: &str = "PreInvocation";
 pub(crate) const PRE_TOOL_EVENT: &str = "PreToolUse";
+pub(crate) const POST_TOOL_EVENT: &str = "PostToolUse";
 pub(crate) const QUESTION_MATCHER: &str = "ask_question";
 
 const HOOK_EVENT_MARKER: &str = "hook-event";
 const PROMPT_CONTEXT_MARKER: &str = "prompt-context";
 const QUESTION_GATE_MARKER: &str = "question-gate";
+const QUESTION_ANSWERED_GATE_MARKER: &str = "question-answered-gate";
 const HEADLESS_APPROVAL_MARKER: &str = "headless-approval-gate";
 const INTERACTIVE_APPROVAL_MARKER: &str = "approval-gate";
 const HOOK_TIMEOUT_SECONDS: u64 = 10;
@@ -168,6 +170,7 @@ pub(crate) fn install_hooks(bridge_command: &str, dry_run: bool) -> Result<Value
     let spool_cmd = format!("{binary} {HOOK_EVENT_MARKER}");
     let prompt_cmd = format!("{binary} {PROMPT_CONTEXT_MARKER}");
     let question_cmd = format!("{binary} {QUESTION_GATE_MARKER}");
+    let question_answered_cmd = format!("{binary} {QUESTION_ANSWERED_GATE_MARKER}");
     let headless_cmd = format!("{binary} {HEADLESS_APPROVAL_MARKER}");
     let interactive_cmd = format!("{binary} {INTERACTIVE_APPROVAL_MARKER}");
     let approval_timeout = approval_hook_timeout_seconds();
@@ -237,6 +240,18 @@ pub(crate) fn install_hooks(bridge_command: &str, dry_run: bool) -> Result<Value
     );
     installed.push(PROMPT_CONTEXT_EVENT.to_string());
     spec.insert(PRE_TOOL_EVENT.to_string(), Value::Array(pre_tool_groups));
+    spec.insert(
+        POST_TOOL_EVENT.to_string(),
+        json!([{
+            "matcher": QUESTION_MATCHER,
+            "hooks": [{
+                "type": "command",
+                "command": question_answered_cmd,
+                "timeout": HOOK_TIMEOUT_SECONDS
+            }]
+        }]),
+    );
+    installed.push(format!("{POST_TOOL_EVENT}({QUESTION_MATCHER})"));
 
     root.insert(NAMED_HOOK_KEY.to_string(), Value::Object(spec));
 
@@ -254,6 +269,7 @@ pub(crate) fn install_hooks(bridge_command: &str, dry_run: bool) -> Result<Value
         "command": spool_cmd,
         "promptContextCommand": prompt_cmd,
         "questionCommand": question_cmd,
+        "questionAnsweredCommand": question_answered_cmd,
         "headlessApprovalCommand": headless_cmd,
         "headlessApprovalMatcher": headless_matcher,
         "interactiveApprovalMatcher": interactive_matcher,
@@ -409,6 +425,13 @@ pub(crate) fn hooks_status() -> Result<Value> {
     check(
         format!("{PRE_TOOL_EVENT}({QUESTION_MATCHER})"),
         current_question_matcher.as_deref() == Some(QUESTION_MATCHER),
+    );
+
+    let current_question_answered_matcher = spec
+        .and_then(|s| installed_group_matcher(s, POST_TOOL_EVENT, QUESTION_ANSWERED_GATE_MARKER));
+    check(
+        format!("{POST_TOOL_EVENT}({QUESTION_MATCHER})"),
+        current_question_answered_matcher.as_deref() == Some(QUESTION_MATCHER),
     );
 
     let expected_headless = headless_approval_matcher();

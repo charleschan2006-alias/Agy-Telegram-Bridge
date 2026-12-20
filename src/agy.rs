@@ -292,6 +292,7 @@ pub(crate) fn set_away_mode(conn: &Connection, away: bool, now: u64) -> Result<V
         })
     } else {
         let cleared_pending = clear_pending_outbound_events(conn)?;
+        let _ = crate::state::expire_open_native_questions_on_back(conn, now)?;
         crate::daemon::end_sync_error_streak(conn)?;
         conn.execute(
             "DELETE FROM settings WHERE key IN ('away_started_at', 'away_session_id')",
@@ -2712,10 +2713,16 @@ pub(crate) fn session_tty_path() -> Option<PathBuf> {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn session_terminal() -> Option<SessionTerminal> {
     #[cfg(test)]
     {
+        if let Ok(raw) = env::var("TINYATB_TEST_SESSION_TERMINAL") {
+            let mut parts = raw.splitn(3, ':');
+            let pid = parts.next()?.parse::<u32>().ok()?;
+            let start = parts.next()?.to_string();
+            let tty = PathBuf::from(parts.next()?);
+            return Some(SessionTerminal { pid, start, tty });
+        }
         None
     }
     #[cfg(not(test))]
@@ -2733,7 +2740,11 @@ pub(crate) fn session_terminal() -> Option<SessionTerminal> {
 pub(crate) fn current_session_window() -> SessionWindow {
     #[cfg(test)]
     {
-        SessionWindow::Unverified
+        match env::var("TINYATB_TEST_SESSION_WINDOW").as_deref() {
+            Ok("window") => SessionWindow::Window,
+            Ok("background") => SessionWindow::Background,
+            _ => SessionWindow::Unverified,
+        }
     }
     #[cfg(not(test))]
     {

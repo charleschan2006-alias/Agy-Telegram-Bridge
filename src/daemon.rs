@@ -1351,6 +1351,26 @@ fn daemon_cycle_lanes(
                 })
             );
         }
+        if let Err(error) = crate::approvals::sweep_pc_keyboard_wins(conn, now) {
+            println!(
+                "{}",
+                json!({
+                    "ok": false,
+                    "action": "pc_keyboard_sweep_error",
+                    "error": format!("{error:#}")
+                })
+            );
+        }
+        if let Err(error) = crate::approvals::reopen_unconfirmed_deliveries(conn, now) {
+            println!(
+                "{}",
+                json!({
+                    "ok": false,
+                    "action": "unconfirmed_xtest_sweep_error",
+                    "error": format!("{error:#}")
+                })
+            );
+        }
     }
     // Settled questions close their phone messages (v0.2.21): buttons become
     // one line saying how it ended, polls stop taking votes. Every wake: the
@@ -1383,6 +1403,258 @@ fn daemon_cycle_lanes(
         "telegramUpdates": telegram_updates,
         "pending": pending_outbound_count(conn)?
     }))
+}
+
+#[cfg_attr(test, allow(dead_code))]
+const INPUT_LISTENER_PIDS_FILE: &str = "input-listener.pids";
+
+struct X11KeyboardListenerGuard {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    child: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>,
+    threads: Vec<thread::JoinHandle<()>>,
+}
+
+impl Drop for X11KeyboardListenerGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut c) = guard.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn is_our_recorded_listener(pid: u32, expected_ticks: &str) -> bool {
+    crate::agy::process_start_ticks(pid).as_deref() == Some(expected_ticks)
+        && std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|cmdline| {
+            let s = String::from_utf8_lossy(&cmdline);
+            s.contains("xtest_answer.py") && s.contains("listen")
+        })
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn cleanup_recorded_listener_pids(dir: &Path) {
+    let pids_path = dir.join(INPUT_LISTENER_PIDS_FILE);
+    let raw = std::fs::read_to_string(&pids_path).unwrap_or_default();
+    for line in raw.lines() {
+        let Some((pid_str, ticks)) = line.split_once(' ') else {
+            continue;
+        };
+        let Ok(pid) = pid_str.trim().parse::<u32>() else {
+            continue;
+        };
+        if is_our_recorded_listener(pid, ticks.trim()) {
+            if let Ok(kpid) = libc::pid_t::try_from(pid) {
+                unsafe {
+                    libc::kill(kpid, libc::SIGTERM);
+                }
+            }
+        }
+    }
+    let _ = std::fs::write(&pids_path, "");
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn remember_listener_pid(dir: &Path, pid: u32) {
+    let Some(ticks) = crate::agy::process_start_ticks(pid) else {
+        return;
+    };
+    let _ = std::fs::write(
+        dir.join(INPUT_LISTENER_PIDS_FILE),
+        format!("{pid} {ticks}\n"),
+    );
+}
+
+#[cfg_attr(test, allow(dead_code))]
+fn atomic_write_json(dir: &Path, filename: &str, value: &Value) {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{filename}.{}.{n}.tmp", std::process::id()));
+    if std::fs::write(&tmp, value.to_string()).is_err()
+        || std::fs::rename(&tmp, dir.join(filename)).is_err()
+    {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+#[cfg(test)]
+fn start_x11_keyboard_listener() -> Option<X11KeyboardListenerGuard> {
+    None
+}
+
+#[cfg(not(test))]
+fn start_x11_keyboard_listener() -> Option<X11KeyboardListenerGuard> {
+    use std::io::BufRead as _;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let dir = state_dir_path().ok()?;
+    cleanup_recorded_listener_pids(&dir);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let child_slot: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
+    let up_since_ms = Arc::new(AtomicU64::new(0));
+    let pending_key_ms = Arc::new(AtomicU64::new(0));
+    let last_activity_write: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+
+    // 1. Heartbeat + trailing-flush thread (every 1s while connected)
+    let hb_stop = Arc::clone(&stop);
+    let hb_dir = dir.clone();
+    let hb_up = Arc::clone(&up_since_ms);
+    let hb_pending = Arc::clone(&pending_key_ms);
+    let hb_last_write = Arc::clone(&last_activity_write);
+    let hb_thread = thread::spawn(move || {
+        while !hb_stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_secs(1));
+            if hb_stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let up = hb_up.load(Ordering::SeqCst);
+            if up == 0 {
+                continue;
+            }
+            let pend = hb_pending.swap(0, Ordering::SeqCst);
+            if pend > 0 {
+                atomic_write_json(
+                    &hb_dir,
+                    crate::approvals::INPUT_ACTIVITY_FILE,
+                    &json!({ "lastInputAtMs": pend }),
+                );
+                if let Ok(mut lw) = hb_last_write.lock() {
+                    *lw = Some(Instant::now());
+                }
+            }
+            if let Ok(now) = now_millis() {
+                atomic_write_json(
+                    &hb_dir,
+                    crate::approvals::INPUT_LISTENER_FILE,
+                    &json!({ "aliveAtMs": now, "upSinceMs": up }),
+                );
+            }
+        }
+    });
+
+    // 2. XInput2 RawKeyPress reader thread (`python3 xtest_answer.py listen`)
+    let rd_stop = Arc::clone(&stop);
+    let rd_child = Arc::clone(&child_slot);
+    let rd_up = Arc::clone(&up_since_ms);
+    let rd_pending = Arc::clone(&pending_key_ms);
+    let rd_last_write = Arc::clone(&last_activity_write);
+    let rd_dir = dir;
+    let rd_thread = thread::spawn(move || {
+        while !rd_stop.load(Ordering::Relaxed) {
+            let Some(helper) = crate::xtest_dialog::materialize_helper() else {
+                thread::sleep(Duration::from_secs(5));
+                continue;
+            };
+            let Some((display, xauth)) = crate::xtest_dialog::discover_x11_env() else {
+                thread::sleep(Duration::from_secs(5));
+                continue;
+            };
+            let mut cmd = Command::new("python3");
+            cmd.arg(&helper)
+                .arg("listen")
+                .env("DISPLAY", display)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null());
+            if let Some(xa) = xauth {
+                cmd.env("XAUTHORITY", xa);
+            }
+            #[cfg(target_os = "linux")]
+            unsafe {
+                use std::os::unix::process::CommandExt as _;
+                cmd.pre_exec(|| {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                    Ok(())
+                });
+            }
+            let Ok(mut child) = cmd.spawn() else {
+                thread::sleep(Duration::from_secs(3));
+                continue;
+            };
+            remember_listener_pid(&rd_dir, child.id());
+            let Some(stdout) = child.stdout.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                thread::sleep(Duration::from_secs(2));
+                continue;
+            };
+            {
+                let mut guard = rd_child.lock().unwrap_or_else(|p| p.into_inner());
+                if rd_stop.load(Ordering::SeqCst) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                *guard = Some(child);
+            }
+
+            let reader = std::io::BufReader::new(stdout);
+            for line in reader.lines().map_while(Result::ok) {
+                if rd_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let trimmed = line.trim();
+                if trimmed == "READY" {
+                    if let Ok(now) = now_millis() {
+                        rd_up.store(now, Ordering::SeqCst);
+                        atomic_write_json(
+                            &rd_dir,
+                            crate::approvals::INPUT_LISTENER_FILE,
+                            &json!({ "aliveAtMs": now, "upSinceMs": now }),
+                        );
+                    }
+                } else if trimmed == "KEY" {
+                    if let Ok(now) = now_millis() {
+                        let should_write_now = rd_last_write
+                            .lock()
+                            .map(|lw| {
+                                lw.map(|t| t.elapsed() >= Duration::from_secs(1))
+                                    .unwrap_or(true)
+                            })
+                            .unwrap_or(true);
+                        if should_write_now {
+                            rd_pending.store(0, Ordering::SeqCst);
+                            atomic_write_json(
+                                &rd_dir,
+                                crate::approvals::INPUT_ACTIVITY_FILE,
+                                &json!({ "lastInputAtMs": now }),
+                            );
+                            if let Ok(mut lw) = rd_last_write.lock() {
+                                *lw = Some(Instant::now());
+                            }
+                        } else {
+                            rd_pending.fetch_max(now, Ordering::SeqCst);
+                        }
+                    }
+                }
+            }
+
+            rd_up.store(0, Ordering::SeqCst);
+            if let Ok(mut guard) = rd_child.lock() {
+                if let Some(mut c) = guard.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+            if !rd_stop.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_secs(2));
+            }
+        }
+    });
+
+    Some(X11KeyboardListenerGuard {
+        stop,
+        child: child_slot,
+        threads: vec![hb_thread, rd_thread],
+    })
 }
 
 pub(crate) fn run_daemon(once: bool, poll_interval: u64, timeout: Duration) -> Result<()> {
@@ -1421,6 +1693,7 @@ pub(crate) fn run_daemon(once: bool, poll_interval: u64, timeout: Duration) -> R
         }))?
     );
     let watch_rx = start_agy_watch_receiver().ok();
+    let _input_listener = start_x11_keyboard_listener();
     // Monotonic OS clock for loop scheduling: immune to NTP / VM backward or
     // forward wall-clock jumps so Telegram polling and sync never stall.
     let mut last_prune_at: Option<Instant> = None;

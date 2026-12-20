@@ -2959,6 +2959,230 @@ fn held_answer_toast(conn: &Connection, question_id: &str, answer: &str) -> Stri
 }
 
 const BATCH_HANDED_OFF: &str = "这组题已经提交过了。";
+const PC_WON_TOAST: &str = "🖥️ 电脑上已经在操作这道题，以电脑上的答案为准。";
+
+/// Declare `anchor_question_id`'s batch won by the PC keyboard (`电脑优先`):
+/// stamps `pc_won_at` + `submitted_at`, withdraws any pending batch reminder,
+/// and enqueues a one-time notice to Telegram.
+pub(crate) fn declare_pc_won(
+    conn: &Connection,
+    anchor_question_id: &str,
+    thread_id: &str,
+    now: u64,
+) -> Result<()> {
+    if !crate::state::mark_batch_pc_won(conn, anchor_question_id, now)? {
+        return Ok(());
+    }
+    if let Ok(Some(rows)) = crate::state::batch_rows(conn, anchor_question_id, now) {
+        let _ = crate::state::cancel_pending_push_inner(
+            conn,
+            &format!("question-batch-submit:{}", rows.batch_id),
+            now,
+        );
+    }
+    let label = short_thread_id(thread_id);
+    let event = json!({
+        "type": "bridge_notice",
+        "threadId": thread_id,
+        "observedAt": now,
+        "eventKey": format!("pc-won:{anchor_question_id}"),
+        "message": format!("🖥️ 🧵 {label} — 检测到电脑端已作答或正在按键，本题以电脑端为准（手机按钮已收起）。"),
+    });
+    let _ = crate::state::enqueue_outbound_event(conn, &event, now, "bridge");
+    Ok(())
+}
+
+/// Drive an XTEST-released interactive question or multi-question batch into
+/// `agy`'s native BubbleTea v2 `AskQuestionModel` dialog on the session's X11
+/// terminal window, honoring `电脑优先`.
+fn type_interactive_xtest_batch(
+    conn: &Connection,
+    batch: &crate::state::BatchRows,
+    now: u64,
+) -> Result<(String, ApprovalAnswer, bool)> {
+    use crate::xtest_dialog::{InjectOutcome, TabPick, XtestGates};
+    let picks: Vec<TabPick> = (0..batch.total)
+        .map(|seq| {
+            let Some(tab) = batch.tabs.iter().find(|t| t.seq == seq) else {
+                return TabPick::Skip {
+                    multi_select: true,
+                    options_len: 0,
+                };
+            };
+            let Some(staged) = tab.staged_answer.as_ref() else {
+                return TabPick::Skip {
+                    multi_select: tab.multi_select,
+                    options_len: tab.options.len(),
+                };
+            };
+            if tab.multi_select {
+                if tab.checked.is_empty() {
+                    return TabPick::Skip {
+                        multi_select: true,
+                        options_len: tab.options.len(),
+                    };
+                }
+                return TabPick::Multi(tab.checked.clone());
+            }
+            match tab.options.iter().position(|opt| opt == staged) {
+                Some(idx) => TabPick::Single(idx),
+                None => TabPick::WriteIn {
+                    text: staged.clone(),
+                    options_len: tab.options.len(),
+                },
+            }
+        })
+        .collect();
+
+    let answered = picks
+        .iter()
+        .filter(|p| !matches!(p, TabPick::Skip { .. }))
+        .count();
+    if answered == 0 {
+        return Ok((
+            "还没有任何题答了，先点题目的选项。".to_string(),
+            ApprovalAnswer::Unknown,
+            true,
+        ));
+    }
+    let Some(terminal) = batch.inject_terminal.as_ref() else {
+        return Ok((
+            "没能定位电脑上的终端进程，请在电脑窗口作答（未记录）。".to_string(),
+            ApprovalAnswer::Unknown,
+            false,
+        ));
+    };
+    if crate::agy::get_away_mode(conn)?["away"].as_bool() != Some(true) {
+        let _ = crate::state::expire_open_native_questions_on_back(conn, now);
+        return Ok((
+            "已切回电脑模式（/back），请在电脑终端窗口直接作答。".to_string(),
+            ApprovalAnswer::Expired,
+            false,
+        ));
+    }
+    if !crate::approvals::terminal_process_alive(terminal) {
+        let _ = crate::state::expire_xtest_batch_for_dead_terminal(
+            conn,
+            &batch.batch_id,
+            &batch.thread_id,
+            now,
+        );
+        return Ok((
+            "该终端会话已结束，问题窗口已关闭。".to_string(),
+            ApprovalAnswer::Expired,
+            false,
+        ));
+    }
+    let anchor = batch.tabs[0].question_id.clone();
+    let since = batch.created_at;
+    if !matches!(crate::approvals::local_input_since(since), Some(false)) {
+        let _ = declare_pc_won(conn, &anchor, &batch.thread_id, now);
+        return Ok((
+            PC_WON_TOAST.to_string(),
+            ApprovalAnswer::AlreadyAnswered,
+            false,
+        ));
+    }
+    if crate::approvals::reopened_session_moved(conn, &anchor, &batch.thread_id) {
+        return Ok((
+            "这个会话已经继续往下走了，手机不再补打字；请用 /threads 查看最新状态。".to_string(),
+            ApprovalAnswer::AlreadyAnswered,
+            false,
+        ));
+    }
+
+    let clock = {
+        let started = std::time::Instant::now();
+        move || now.saturating_add(started.elapsed().as_millis() as u64)
+    };
+    let pc_touched = std::cell::Cell::new(false);
+    let typing_stamp = clock().max(1);
+    let _ = crate::state::set_batch_phone_typing(conn, &anchor, typing_stamp);
+
+    let (batch_id, thread_id, expected_rows) =
+        (&batch.batch_id, &batch.thread_id, batch.tabs.len());
+    let still_open = || {
+        let cur = clock();
+        let open = matches!(
+            crate::state::batch_rows(conn, &anchor, cur),
+            Ok(Some(b)) if b.live() && b.tabs.iter().all(|t| !t.delivered)
+        );
+        if open && !matches!(crate::approvals::local_input_since(since), Some(false)) {
+            pc_touched.set(true);
+            return false;
+        }
+        open
+    };
+    let still_ours = || {
+        let cur = clock();
+        matches!(
+            crate::state::batch_rows(conn, &anchor, cur),
+            Ok(Some(b)) if !b.expired && b.tabs.iter().all(|t| !t.answered)
+        )
+    };
+    let gates = XtestGates {
+        still_open: &still_open,
+        claim: &|| {
+            crate::state::claim_batch_delivery(conn, batch_id, thread_id, expected_rows, clock())
+                .unwrap_or(false)
+        },
+        still_ours: &still_ours,
+        release: &|| {
+            let _ = crate::state::release_batch_delivery(conn, batch_id, thread_id);
+        },
+    };
+    let outcome =
+        crate::xtest_dialog::inject_via_xtest(thread_id, terminal, &picks, &gates, &|| {
+            pc_touched.set(true)
+        });
+    let _ = crate::state::clear_batch_phone_typing(conn, &anchor, typing_stamp);
+
+    if outcome == InjectOutcome::Delivered && !pc_touched.get() {
+        let ended = clock();
+        let _ = crate::state::mark_delivery_typed(conn, &anchor, ended);
+    }
+    if pc_touched.get() {
+        let _ = declare_pc_won(conn, &anchor, &batch.thread_id, now);
+        return Ok((
+            PC_WON_TOAST.to_string(),
+            ApprovalAnswer::AlreadyAnswered,
+            false,
+        ));
+    }
+    Ok(match outcome {
+        InjectOutcome::Delivered => {
+            let msg = if batch.total == 1 {
+                let shown = batch.tabs[0]
+                    .staged_answer
+                    .as_deref()
+                    .unwrap_or("答案");
+                format!("已把「{shown}」送进电脑上的终端对话框，由 agy 确认后记录。")
+            } else {
+                format!(
+                    "已把 {answered}/{} 题的答案送进电脑上的终端对话框并提交，由 agy 确认后记录。",
+                    batch.total
+                )
+            };
+            (msg, ApprovalAnswer::Delivered, false)
+        }
+        InjectOutcome::SubmitPending | InjectOutcome::PartlyTyped => (
+            "答案未能完整送进电脑终端并提交（可能窗口焦点切换或键盘同时操作），请到电脑上核对后提交。"
+                .to_string(),
+            ApprovalAnswer::Delivered,
+            false,
+        ),
+        InjectOutcome::Unreachable => (
+            if batch.total == 1 {
+                "没能把答案送进电脑上的终端对话框（未打字，可再次点击重试或在电脑上作答）。".to_string()
+            } else {
+                "没能送进电脑上的终端对话框（已暂存答案仍在，可点「提交已答的」重试或在电脑上作答）。"
+                    .to_string()
+            },
+            ApprovalAnswer::Unknown,
+            true,
+        ),
+    })
+}
 
 /// Record an answer for a held single question or stage a tab of a held
 /// multi-question batch (auto-submitting once all tabs are staged).
@@ -3056,6 +3280,9 @@ fn record_resolved_held_question_answer(
                 .iter()
                 .all(|t| t.staged_answer.is_some() || t.answered)
             {
+                if rows.inject_window.is_some() {
+                    return type_interactive_xtest_batch(conn, &rows, now);
+                }
                 crate::state::mark_batch_submitted(conn, &rows.batch_id, &rows.thread_id, now)?;
                 return Ok((
                     format!(
@@ -3111,6 +3338,10 @@ fn submit_question_batch(conn: &Connection, question_id: &str, now: u64) -> Resu
         .any(|t| t.staged_answer.is_some() || t.answered)
     {
         return Ok(("还没有任何题答了，先点题目的选项。".to_string(), true));
+    }
+    if batch.inject_window.is_some() {
+        let (toast, _outcome, retryable) = type_interactive_xtest_batch(conn, &batch, now)?;
+        return Ok((toast, retryable));
     }
     crate::state::mark_batch_submitted(conn, &batch.batch_id, &batch.thread_id, now)?;
     Ok(("已提交已答的题（没答的留空）。".to_string(), false))
@@ -3844,7 +4075,11 @@ fn checkbox_keyboard(
 /// interactive batch tab is staged (and the batch typed once complete); a
 /// background fork's tab is typed into its dialog. Returns the toast and
 /// whether the button stays live.
-fn submit_checked(conn: &Connection, question_id: &str, now: u64) -> Result<(String, bool)> {
+pub(crate) fn submit_checked(
+    conn: &Connection,
+    question_id: &str,
+    now: u64,
+) -> Result<(String, bool)> {
     let Some(prompt) = crate::state::question_prompt(conn, question_id)? else {
         return Ok(("这个按钮已经失效了。".to_string(), false));
     };

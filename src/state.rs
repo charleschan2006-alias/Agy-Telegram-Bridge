@@ -4558,20 +4558,13 @@ pub(crate) fn open_prompts(
         "SELECT thread_id, question_id, question, options_json, multi_select
          FROM pending_questions AS q
          WHERE q.answer IS NULL AND q.expires_at >= ?1
+           AND q.pc_won_at IS NULL AND q.submitted_at IS NULL
            AND (
                 (q.delivered_at IS NULL AND q.staged_answer IS NULL)
                 OR (q.batch_id IS NOT NULL AND q.delivered_at IS NULL AND NOT EXISTS (
                       SELECT 1 FROM pending_questions AS u
                       WHERE u.batch_id = q.batch_id AND u.thread_id = q.thread_id
-                        AND u.staged_answer IS NULL AND u.answer IS NULL))
-                -- A delivered tab is re-offered ONLY when its whole batch is
-                -- delivered and none of it is answered yet: the dialog is then
-                -- parked on Submit waiting for someone to press Enter, and
-                -- this row's tap performs that submit (nothing is retyped).
-                OR (q.batch_id IS NOT NULL AND NOT EXISTS (
-                      SELECT 1 FROM pending_questions AS s
-                      WHERE s.batch_id = q.batch_id AND s.thread_id = q.thread_id
-                        AND (s.delivered_at IS NULL OR s.answer IS NOT NULL))))
+                        AND u.staged_answer IS NULL AND u.answer IS NULL)))
          ORDER BY q.created_at ASC, COALESCE(q.batch_seq, 0) DESC",
     )?;
     let rows = questions.query_map(params![to_sql_i64(now)?], |row| {
@@ -6107,18 +6100,77 @@ pub(crate) fn pending_question_status(
 /// that never fired); closing them all is correct and stops `/threads`
 /// re-offering leftovers. Conditional on `answer IS NULL`, so it never
 /// overwrites a real recorded answer. Returns how many rows it closed.
-#[allow(dead_code)]
 pub(crate) fn settle_open_native_questions_for_session(
     conn: &Connection,
     thread_id: &str,
     now: u64,
 ) -> Result<usize> {
     let changed = conn.execute(
-        "UPDATE pending_questions SET answer = ?2, answered_at = ?3
+        "UPDATE pending_questions
+         SET answer = CASE
+             WHEN delivered_at IS NOT NULL AND pc_won_at IS NULL
+             THEN COALESCE(staged_answer, '（已跳过）')
+             ELSE ?2
+         END,
+         answered_at = ?3
          WHERE thread_id = ?1 AND answer IS NULL AND native_attach = 1",
         params![thread_id, QUESTION_ANSWERED_ELSEWHERE, to_sql_i64(now)?],
     )?;
     Ok(changed)
+}
+
+/// Expire all open interactive XTEST questions across every session when `/back`
+/// (`away off`) is triggered, or expire a specific batch when its owning
+/// terminal `agy` process has exited. Withdraws any undelivered question,
+/// batch-submit, or reminder pushes so Telegram keyboards/polls fold cleanly.
+pub(crate) fn expire_open_native_questions_on_back(conn: &Connection, now: u64) -> Result<usize> {
+    let rows: Vec<(String, Option<String>)> = {
+        let mut stmt = conn.prepare(
+            "SELECT question_id, batch_id FROM pending_questions
+             WHERE native_attach = 1 AND answer IS NULL AND turn_id IS NULL",
+        )?;
+        let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut expired = 0usize;
+    let mut seen_batches = std::collections::BTreeSet::new();
+    for (qid, bid) in rows {
+        if expire_or_take_answer(conn, &qid, now)?.is_none() {
+            cancel_pending_push_inner(conn, &format!("question:{qid}"), now)?;
+            expired += 1;
+        }
+        if let Some(bid) = bid {
+            if seen_batches.insert(bid.clone()) {
+                cancel_pending_push_inner(conn, &format!("question-batch-submit:{bid}"), now)?;
+            }
+        }
+    }
+    Ok(expired)
+}
+
+pub(crate) fn expire_xtest_batch_for_dead_terminal(
+    conn: &Connection,
+    batch_id: &str,
+    thread_id: &str,
+    now: u64,
+) -> Result<usize> {
+    let qids: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT question_id FROM pending_questions
+             WHERE batch_id = ?1 AND thread_id = ?2 AND answer IS NULL",
+        )?;
+        let mapped = stmt.query_map(params![batch_id, thread_id], |r| r.get(0))?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut expired = 0usize;
+    for qid in qids {
+        if expire_or_take_answer(conn, &qid, now)?.is_none() {
+            cancel_pending_push_inner(conn, &format!("question:{qid}"), now)?;
+            expired += 1;
+        }
+    }
+    cancel_pending_push_inner(conn, &format!("question-batch-submit:{batch_id}"), now)?;
+    Ok(expired)
 }
 
 /// The PostToolUse "answered" hook's AUTHORITATIVE record. `answers` is the

@@ -59,6 +59,9 @@ directly with Antigravity's documented local surfaces:
      - `matcher: "ask_question"` → `tinyatb question-gate`
      - `matcher: "run_command|write_file|edit_file|..."` → `tinyatb headless-approval-gate`
      - optional `approvalTools` matcher → `tinyatb approval-gate`
+   - `PostToolUse` (grouped regex matcher) →
+     - `matcher: "ask_question"` → `tinyatb question-answered-gate` (settles X11
+       TUI双向竞速 prompts and records authoritative answers from `transcript.jsonl`)
 2. **Conversation Metadata & Transcripts** —
    - `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`
      (fallback `transcript_full.jsonl`) is scanned with nanosecond+inode
@@ -90,12 +93,20 @@ directly with Antigravity's documented local surfaces:
      "reason": "..."}` (fail closed)**. User terminal sessions carry no
      `TINYATB_BRIDGE_TURN` token and exit the headless gate in < 0.5 ms without
      touching disk or SQLite.
-   - `question-gate` intercepts `ask_question`, pushes buttons / native
-     multi-select polls to Telegram, and once answered returns the user's
-     authoritative choice(s) via `PreToolUse` `deny` + `reason` so `agy`
-     proceeds immediately without opening a blocking TUI prompt. Settled prompts
-     automatically collapse their Telegram inline keyboards and stop active
-     polls.
+   - `question-gate` intercepts `ask_question`:
+     - **X11 Terminal TUI Bidirectional Racing (`v0.2.0`)**: when an interactive
+       `agy` session runs in an X11 terminal with an active `XInput2`
+       `RawKeyPressMask` keyboard listener, `question-gate` pushes buttons /
+       native multi-select polls to Telegram and immediately returns `{}` so
+       `agy`'s BubbleTea v2 `AskQuestionModel` opens natively on the desktop
+       screen. Whichever surface answers first wins (`电脑优先` physical-key
+       fence + `OSC 2` `pts` title mark + `XTEST` cursor/checkbox/PRIMARY-paste
+       injection + `PostToolUse` `question-answered-gate` authoritative sync).
+     - **Headless / SSH / tmux Held Gate**: when no X11 terminal window is
+       attached (e.g. headless `/new` or `Reply` turns, SSH, or `tmux`), holds in
+       `PreToolUse` and returns the user's authoritative choice(s) via `deny` +
+       `reason`. Settled prompts automatically collapse their Telegram inline
+       keyboards and stop active polls.
 
 ## Install
 
@@ -203,7 +214,8 @@ preserving `config.json`.
     入单条提示，引导模型优先调用 `ask_question`。
   - `PreToolUse`（带正则 matcher 分组）→ `question-gate`（拦截 `ask_question`）、
     `headless-approval-gate`（拦截无头回合写/执行类工具）以及可选的
-    `approval-gate`（离座交互审批）。
+    `approval-gate`（离座交互审批）；`PostToolUse(ask_question)` →
+    `question-answered-gate`（采集终端原生弹窗结果并收起手机按钮/投票）。
 - **会话发现与标题优先级**：扫描
   `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`，
   自动剥离 `<USER_REQUEST>` 标签提取纯净对话；以只读模式查询

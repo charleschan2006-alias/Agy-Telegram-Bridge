@@ -109,6 +109,11 @@ pub(crate) enum Commands {
     QuestionGate,
     #[command(
         hide = true,
+        about = "PostToolUse hook: record native ask_question completion and settle phone prompts"
+    )]
+    QuestionAnsweredGate,
+    #[command(
+        hide = true,
         about = "PreInvocation hook: teach away-mode sessions to ask choices via ask_question"
     )]
     PromptContext,

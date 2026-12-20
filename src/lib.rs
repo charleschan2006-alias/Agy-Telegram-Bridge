@@ -16,6 +16,7 @@ mod hooks;
 mod projects;
 mod state;
 mod telegram;
+mod xtest_dialog;
 
 use crate::agy::{
     find_session_file, get_away_mode, normalized_message, parse_transcript_messages,
@@ -358,6 +359,13 @@ fn run() -> Result<i32> {
             let stdin = std::io::stdin();
             let result =
                 approvals::run_question_gate(&mut stdin.lock(), now).unwrap_or_else(|_| json!({}));
+            println!("{}", serde_json::to_string(&result)?);
+        }
+        Commands::QuestionAnsweredGate => {
+            let now = now_millis().unwrap_or(0);
+            let stdin = std::io::stdin();
+            let result = approvals::run_question_answered_gate(&mut stdin.lock(), now)
+                .unwrap_or_else(|_| json!({}));
             println!("{}", serde_json::to_string(&result)?);
         }
         Commands::PromptContext => {
@@ -727,6 +735,10 @@ const RESET_RUNTIME_FILES: &[&str] = &[
     "state.db-shm",
     "remote-mode.json",
     "daemon.lock",
+    "spawn.lock",
+    "input-listener.json",
+    "input-activity.json",
+    "input-listener.pids",
 ];
 
 fn has_content_verified_tinyatb_ownership(state_dir: &std::path::Path) -> bool {
