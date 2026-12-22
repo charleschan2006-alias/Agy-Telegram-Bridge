@@ -2341,7 +2341,7 @@ mod tests {
         let answerer = std::thread::spawn(move || {
             let db = root_bg.join("state.db");
             let conn = create_state_db(&db).unwrap();
-            for _ in 0..40 {
+            for _ in 0..100 {
                 let qid: Option<String> = conn
                     .query_row(
                         "SELECT question_id FROM pending_questions LIMIT 1",

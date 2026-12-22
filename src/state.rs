@@ -577,6 +577,14 @@ pub(crate) fn prune_state_logs(conn: &Connection, now: u64) -> Result<usize> {
         "DELETE FROM telegram_command_routes WHERE created_at < ?1",
         params![sql_cutoff],
     )?;
+    let closed_messages = conn.execute(
+        "DELETE FROM closed_question_messages WHERE closed_at < ?1",
+        params![sql_cutoff],
+    )?;
+    let approval_keyboards = conn.execute(
+        "DELETE FROM approval_keyboard_messages WHERE created_at < ?1",
+        params![sql_cutoff],
+    )?;
     Ok(inbound
         + actions
         + injections
@@ -589,7 +597,9 @@ pub(crate) fn prune_state_logs(conn: &Connection, now: u64) -> Result<usize> {
         + transports
         + routes
         + callbacks
-        + commands)
+        + commands
+        + closed_messages
+        + approval_keyboards)
 }
 
 /// Injection debts are short-lived by design: settled ones are history and
@@ -817,6 +827,16 @@ pub(crate) fn init_state_db(conn: &Connection) -> Result<()> {
           closed_at INTEGER NOT NULL,
           PRIMARY KEY(message_id, kind)
         );
+        CREATE TABLE IF NOT EXISTS approval_keyboard_messages (
+          approval_id TEXT NOT NULL,
+          bot_id TEXT NOT NULL DEFAULT '',
+          chat_id TEXT NOT NULL,
+          message_id INTEGER NOT NULL,
+          created_at INTEGER NOT NULL,
+          PRIMARY KEY(bot_id, chat_id, message_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_approval_keyboard_messages_approval
+          ON approval_keyboard_messages(approval_id, bot_id, chat_id);
         CREATE TABLE IF NOT EXISTS dialog_messages (
           chat_id TEXT NOT NULL,
           message_id INTEGER NOT NULL,
@@ -1102,6 +1122,7 @@ pub(crate) fn init_state_db(conn: &Connection) -> Result<()> {
     ensure_column(conn, "pending_approvals", "turn_id", "TEXT")?;
     ensure_column(conn, "telegram_callback_routes", "question_id", "TEXT")?;
     ensure_column(conn, "telegram_callback_routes", "answer", "TEXT")?;
+    ensure_column(conn, "telegram_callback_routes", "bot_id", "TEXT")?;
     ensure_column(
         conn,
         "pending_approvals",
@@ -1109,6 +1130,8 @@ pub(crate) fn init_state_db(conn: &Connection) -> Result<()> {
         "INTEGER NOT NULL DEFAULT 0",
     )?;
     ensure_column(conn, "pending_approvals", "message_id", "INTEGER")?;
+    ensure_column(conn, "pending_approvals", "finalized_at", "INTEGER")?;
+    ensure_column(conn, "pending_approvals", "finalize_tried_at", "INTEGER")?;
     ensure_column(
         conn,
         "outbound_events",
@@ -3968,7 +3991,7 @@ pub(crate) fn attach_approval_message_id(
     message_id: i64,
 ) -> Result<()> {
     conn.execute(
-        "UPDATE pending_approvals SET message_id = ?2 WHERE approval_id = ?1",
+        "UPDATE pending_approvals SET message_id = ?2, finalized_at = NULL WHERE approval_id = ?1",
         params![approval_id, message_id],
     )?;
     Ok(())
@@ -5699,6 +5722,319 @@ pub(crate) fn mark_question_finalized(
     Ok(())
 }
 
+/// An approval whose phone messages should now be closed: decided (`allow` /
+/// `allow_session` / `deny` / `expired`) or past its positive deadline, and
+/// not yet finalized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SettledApproval {
+    pub(crate) approval_id: String,
+    /// Recorded user decision (`None` when expired without an answer).
+    pub(crate) decision: Option<String>,
+    pub(crate) expired: bool,
+    /// `(message_id, any callback_id on it)` for each keyboard message.
+    pub(crate) keyboards: Vec<(i64, String)>,
+}
+
+pub(crate) fn approval_keyboard_close_kind(bot_id: &str, chat_id: &str) -> String {
+    format!("approval_keyboard:{bot_id}:{chat_id}")
+}
+
+/// Synchronise the active `(bot_id, chat_id)` recipient before scanning settled
+/// approvals: pins pre-upgrade `bot_id IS NULL` routes to the bot that actually
+/// owned them, and re-opens `finalized_at` whenever switching back to a
+/// recipient that still has unclosed cards for an already-settled approval.
+pub(crate) fn sync_approval_finalize_recipient(
+    conn: &Connection,
+    bot_id: &str,
+    chat_id: &str,
+) -> Result<()> {
+    const KEY: &str = "approval_finalize_recipient";
+    let current = format!("{bot_id}:{chat_id}");
+    let prev = get_setting_text(conn, KEY)?;
+    let close_kind = approval_keyboard_close_kind(bot_id, chat_id);
+
+    match prev.as_deref() {
+        Some(prev_rec) if prev_rec == current => {
+            conn.execute(
+                "UPDATE telegram_callback_routes
+                 SET bot_id = ?1
+                 WHERE bot_id IS NULL AND chat_id = ?2 AND message_id IS NOT NULL",
+                params![bot_id, chat_id],
+            )?;
+        }
+        Some(prev_rec) => {
+            let prev_bot = prev_rec.split_once(':').map(|(b, _)| b).unwrap_or(prev_rec);
+            conn.execute(
+                "UPDATE telegram_callback_routes
+                 SET bot_id = ?1
+                 WHERE bot_id IS NULL AND message_id IS NOT NULL",
+                params![prev_bot],
+            )?;
+            conn.execute(
+                "UPDATE pending_approvals
+                 SET finalized_at = NULL
+                 WHERE finalized_at IS NOT NULL
+                   AND (EXISTS (
+                          SELECT 1 FROM telegram_callback_routes r
+                          WHERE r.approval_id = pending_approvals.approval_id
+                            AND r.bot_id = ?1 AND r.chat_id = ?2
+                            AND r.message_id IS NOT NULL
+                            AND NOT EXISTS (
+                              SELECT 1 FROM closed_question_messages c
+                              WHERE c.message_id = r.message_id AND c.kind = ?3))
+                        OR EXISTS (
+                          SELECT 1 FROM approval_keyboard_messages m
+                          WHERE m.approval_id = pending_approvals.approval_id
+                            AND m.bot_id = ?1 AND m.chat_id = ?2
+                            AND NOT EXISTS (
+                              SELECT 1 FROM closed_question_messages c
+                              WHERE c.message_id = m.message_id AND c.kind = ?3)))",
+                params![bot_id, chat_id, close_kind],
+            )?;
+            set_setting_text(conn, KEY, &current)?;
+        }
+        None => {
+            let foreign_bot: Option<String> = conn
+                .query_row(
+                    "SELECT SUBSTR(key, 17) FROM settings
+                     WHERE key LIKE 'telegram_offset:%' AND SUBSTR(key, 17) != ?1
+                     LIMIT 1",
+                    params![bot_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(old_bot) = foreign_bot {
+                conn.execute(
+                    "UPDATE telegram_callback_routes
+                     SET bot_id = ?1
+                     WHERE bot_id IS NULL AND message_id IS NOT NULL",
+                    params![old_bot],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE telegram_callback_routes
+                     SET bot_id = ?1
+                     WHERE bot_id IS NULL AND chat_id = ?2 AND message_id IS NOT NULL",
+                    params![bot_id, chat_id],
+                )?;
+            }
+            set_setting_text(conn, KEY, &current)?;
+        }
+    }
+    Ok(())
+}
+
+/// Approvals created, decided, expiring, or newly observed on a card at or
+/// after `since` (covering 24h overnight approvals and late taps on cards whose
+/// initial send response was lost, while skipping historic pre-upgrade rows).
+pub(crate) fn settled_unfinalized_approvals(
+    conn: &Connection,
+    bot_id: &str,
+    chat_id: &str,
+    now: u64,
+    since: u64,
+) -> Result<Vec<SettledApproval>> {
+    sync_approval_finalize_recipient(conn, bot_id, chat_id)?;
+    let now_sql = to_sql_i64(now)?;
+    let since_sql = to_sql_i64(since)?;
+    let mut stmt = conn.prepare(
+        "SELECT approval_id, decision, expires_at
+         FROM pending_approvals
+         WHERE finalized_at IS NULL
+           AND (created_at >= ?2
+                OR (decided_at IS NOT NULL AND decided_at >= ?2)
+                OR (expires_at > 0 AND expires_at >= ?2)
+                OR EXISTS (
+                     SELECT 1 FROM approval_keyboard_messages m
+                     WHERE m.approval_id = pending_approvals.approval_id
+                       AND m.bot_id = ?5 AND m.chat_id = ?4
+                       AND m.created_at >= ?2))
+           AND (finalize_tried_at IS NULL OR finalize_tried_at <= ?3)
+           AND (decision IS NOT NULL OR (expires_at > 0 AND expires_at < ?1))
+           AND (EXISTS (
+                  SELECT 1 FROM telegram_callback_routes r
+                  WHERE r.approval_id = pending_approvals.approval_id
+                    AND r.bot_id = ?5
+                    AND r.chat_id = ?4
+                    AND r.message_id IS NOT NULL)
+                OR EXISTS (
+                  SELECT 1 FROM approval_keyboard_messages m
+                  WHERE m.approval_id = pending_approvals.approval_id
+                    AND m.bot_id = ?5
+                    AND m.chat_id = ?4))
+         ORDER BY created_at ASC
+         LIMIT 20",
+    )?;
+    let rows = stmt
+        .query_map(
+            params![
+                now_sql,
+                since_sql,
+                to_sql_i64(now.saturating_sub(FINALIZE_RETRY_MS))?,
+                chat_id,
+                bot_id
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut settled = Vec::new();
+    for (approval_id, decision, expires_at) in rows {
+        let expires_at_u64 = from_sql_i64(expires_at)?;
+        let expired = decision.as_deref() == Some("expired")
+            || (decision.is_none()
+                && expires_at_u64 > 0
+                && timestamp_to_millis(now) > timestamp_to_millis(expires_at_u64));
+        if decision.is_none() && !expired {
+            continue;
+        }
+        let mut msg_stmt = conn.prepare(
+            "SELECT message_id FROM telegram_callback_routes
+             WHERE approval_id = ?1 AND bot_id = ?3 AND chat_id = ?2 AND message_id IS NOT NULL
+             UNION
+             SELECT message_id FROM approval_keyboard_messages
+             WHERE approval_id = ?1 AND bot_id = ?3 AND chat_id = ?2
+             ORDER BY message_id ASC",
+        )?;
+        let message_ids = msg_stmt
+            .query_map(params![approval_id, chat_id, bot_id], |row| {
+                row.get::<_, i64>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut keyboards = Vec::new();
+        for message_id in message_ids {
+            let cb_id: Option<String> = conn
+                .query_row(
+                    "SELECT COALESCE(
+                       (SELECT MIN(CASE WHEN used_at IS NULL THEN callback_id END)
+                        FROM telegram_callback_routes
+                        WHERE approval_id = ?1 AND bot_id = ?4 AND chat_id = ?2 AND message_id = ?3),
+                       (SELECT MIN(CASE WHEN used_at IS NULL THEN callback_id END)
+                        FROM telegram_callback_routes
+                        WHERE approval_id = ?1 AND ((bot_id = ?4 AND chat_id = ?2) OR message_id IS NULL)),
+                       (SELECT MIN(CASE WHEN used_at IS NULL THEN callback_id END)
+                        FROM telegram_callback_routes
+                        WHERE approval_id = ?1),
+                       (SELECT MIN(callback_id)
+                        FROM telegram_callback_routes
+                        WHERE approval_id = ?1)
+                     )",
+                    params![approval_id, chat_id, message_id, bot_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            if let Some(cb_id) = cb_id {
+                keyboards.push((message_id, cb_id));
+            }
+        }
+        if keyboards.is_empty() {
+            continue;
+        }
+        settled.push(SettledApproval {
+            approval_id,
+            decision: decision.filter(|d| d != "expired"),
+            expired,
+            keyboards,
+        });
+    }
+    Ok(settled)
+}
+
+pub(crate) fn unspend_approval_status_route(conn: &Connection, callback_id: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE telegram_callback_routes
+         SET used_at = NULL
+         WHERE callback_id = ?1 AND approval_id IS NOT NULL",
+        params![callback_id],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn record_approval_keyboard_message(
+    conn: &Connection,
+    approval_id: &str,
+    bot_id: &str,
+    chat_id: &str,
+    message_id: i64,
+    now: u64,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO approval_keyboard_messages(approval_id, bot_id, chat_id, message_id, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(bot_id, chat_id, message_id) DO UPDATE
+         SET created_at = MAX(approval_keyboard_messages.created_at, excluded.created_at)",
+        params![approval_id, bot_id, chat_id, message_id, to_sql_i64(now)?],
+    )?;
+    if !question_message_closed(
+        conn,
+        message_id,
+        &approval_keyboard_close_kind(bot_id, chat_id),
+    )? {
+        conn.execute(
+            "UPDATE pending_approvals SET finalized_at = NULL
+             WHERE approval_id = ?1 AND finalized_at IS NOT NULL",
+            params![approval_id],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn approval_id_for_callback(
+    conn: &Connection,
+    callback_id: &str,
+) -> Result<Option<String>> {
+    let raw: Option<Option<String>> = conn
+        .query_row(
+            "SELECT approval_id FROM telegram_callback_routes WHERE callback_id = ?1",
+            params![callback_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(raw.flatten())
+}
+
+pub(crate) fn mark_approval_finalize_failed(
+    conn: &Connection,
+    approval_id: &str,
+    now: u64,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE pending_approvals SET finalize_tried_at = ?2 WHERE approval_id = ?1",
+        params![approval_id, to_sql_i64(now)?],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn approval_finalized(conn: &Connection, approval_id: &str) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT finalized_at IS NOT NULL FROM pending_approvals WHERE approval_id = ?1",
+            params![approval_id],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?
+        .unwrap_or(true))
+}
+
+pub(crate) fn mark_approval_finalized(
+    conn: &Connection,
+    approval_id: &str,
+    now: u64,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE pending_approvals SET finalized_at = ?2 WHERE approval_id = ?1",
+        params![approval_id, to_sql_i64(now)?],
+    )?;
+    Ok(())
+}
+
 /// The routes of one keyboard message of a question, in button order:
 /// `(callback_id, action, answer)`.
 pub(crate) fn message_question_routes(
@@ -6619,6 +6955,8 @@ pub(crate) fn ensure_telegram_recipient_epoch(
     tx.execute("DELETE FROM telegram_command_routes", [])?;
     tx.execute("DELETE FROM dialog_messages", [])?;
     tx.execute("DELETE FROM telegram_callback_routes", [])?;
+    tx.execute("DELETE FROM closed_question_messages", [])?;
+    tx.execute("DELETE FROM approval_keyboard_messages", [])?;
     // Stop and isolate any in-flight turns belonging to the previous recipient
     // (or unattributed pre-upgrade turns) so they cannot emit new prompts or
     // results to the newly paired recipient.
@@ -6729,12 +7067,20 @@ pub(crate) fn insert_telegram_command_route(
 pub(crate) fn update_telegram_callback_message_id(
     conn: &Connection,
     callback_id: &str,
+    bot_id: &str,
+    chat_id: &str,
     message_id: i64,
+    now: u64,
 ) -> Result<()> {
     conn.execute(
-        "UPDATE telegram_callback_routes SET message_id = ?2 WHERE callback_id = ?1",
-        params![callback_id, message_id],
+        "UPDATE telegram_callback_routes
+         SET bot_id = ?2, chat_id = ?3, message_id = ?4
+         WHERE callback_id = ?1",
+        params![callback_id, bot_id, chat_id, message_id],
     )?;
+    if let Some(approval_id) = approval_id_for_callback(conn, callback_id)? {
+        record_approval_keyboard_message(conn, &approval_id, bot_id, chat_id, message_id, now)?;
+    }
     Ok(())
 }
 

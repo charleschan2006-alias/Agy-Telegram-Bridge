@@ -880,9 +880,17 @@ fn deliver_prepared_telegram_delivery(
     // The keyboard rides on the LAST chunk, so that is the message a button
     // belongs to.
     let keyboard_message_id = *message_ids.last().unwrap_or(&first_message_id);
+    let bot_id = telegram_bot_id(&telegram.bot_token);
     for route in &mut prepared.callback_routes {
         route.message_id = Some(keyboard_message_id);
-        update_telegram_callback_message_id(conn, &route.callback_id, keyboard_message_id)?;
+        update_telegram_callback_message_id(
+            conn,
+            &route.callback_id,
+            &bot_id,
+            &telegram.chat_id,
+            keyboard_message_id,
+            now,
+        )?;
     }
     // A multi-select question's poll goes right under its text (v0.2.21).
     // Best-effort: the text is already out (failing the delivery now would
@@ -3430,8 +3438,11 @@ pub(crate) fn finalize_settled_question_messages(
         return Ok(0);
     }
     let since = now.saturating_sub(24 * 60 * 60 * 1000);
+    let bot_id = telegram_bot_id(&telegram.bot_token);
     let settled = crate::state::settled_unfinalized_questions(conn, now, since)?;
     let batches = crate::state::settled_batch_messages(conn, now, since)?;
+    let approvals =
+        crate::state::settled_unfinalized_approvals(conn, &bot_id, &telegram.chat_id, now, since)?;
     // Bounded per wake (Sol v0.2.21 r2/r3): every call gets at most what is
     // left of the wake's budget; once it is spent the sweep stops. Progress
     // is kept PER MESSAGE (Sol v0.2.21 r4), so the next wake resumes after
@@ -3554,6 +3565,51 @@ pub(crate) fn finalize_settled_question_messages(
             }
         }
     }
+    if !pause {
+        let approval_kind = crate::state::approval_keyboard_close_kind(&bot_id, &telegram.chat_id);
+        'approvals: for approval in &approvals {
+            let label = settled_approval_label(approval);
+            let mut transient = false;
+            for (message_id, callback_id) in &approval.keyboards {
+                if crate::state::question_message_closed(conn, *message_id, &approval_kind)? {
+                    continue;
+                }
+                match close(
+                    "editMessageReplyMarkup",
+                    &one_button(*message_id, &label, callback_id),
+                ) {
+                    None => {
+                        if transient {
+                            crate::state::mark_approval_finalize_failed(
+                                conn,
+                                &approval.approval_id,
+                                now,
+                            )?;
+                            pause = true;
+                        }
+                        break 'approvals;
+                    }
+                    Some(true) => {
+                        crate::state::unspend_approval_status_route(conn, callback_id)?;
+                        crate::state::mark_question_message_closed(
+                            conn,
+                            *message_id,
+                            &approval_kind,
+                            now,
+                        )?;
+                    }
+                    Some(false) => transient = true,
+                }
+            }
+            if transient {
+                crate::state::mark_approval_finalize_failed(conn, &approval.approval_id, now)?;
+                pause = true;
+                break;
+            }
+            crate::state::mark_approval_finalized(conn, &approval.approval_id, now)?;
+            closed += 1;
+        }
+    }
     if pause {
         crate::state::set_setting(
             conn,
@@ -3602,6 +3658,17 @@ fn settled_question_label(question: &crate::state::SettledQuestion) -> String {
         }
         _ if question.expired => "⌛ 手机答复窗口已关闭".to_string(),
         _ => "✅ 已结束".to_string(),
+    }
+}
+
+/// The one line a settled permission approval's buttons collapse to.
+fn settled_approval_label(approval: &crate::state::SettledApproval) -> String {
+    match approval.decision.as_deref() {
+        Some("allow") => "✅ 已允许".to_string(),
+        Some("allow_session") => "🔁 已允许（本会话不再询问）".to_string(),
+        Some("deny") => "❌ 已拒绝".to_string(),
+        _ if approval.expired => "⌛ 手机答复窗口已关闭".to_string(),
+        _ => "✅ 已处理".to_string(),
     }
 }
 
@@ -4247,6 +4314,13 @@ fn record_callback_answer(
         "decision": decision,
         "outcome": format!("{outcome:?}"),
         "recorded": outcome == ApprovalAnswer::Recorded,
+        // Keep status/sibling routes unconsumed once the approval has settled
+        // so tapping the collapsed status pill repeatedly always reports the
+        // approval's standing rather than degrading to "button already used".
+        "keepRoute": matches!(
+            outcome,
+            ApprovalAnswer::AlreadyAnswered | ApprovalAnswer::Expired
+        ),
         "toast": toast
     }))
 }
@@ -4869,6 +4943,18 @@ fn process_telegram_update_batch(
                     .and_then(Value::as_i64);
                 match extract_telegram_callback_route(conn, callback_query, telegram)? {
                     TelegramCallbackLookup::Route(route) => {
+                        if let (Some(approval_id), Some(message_id)) =
+                            (route.approval_id.as_deref(), route_message_id)
+                        {
+                            crate::state::record_approval_keyboard_message(
+                                conn,
+                                approval_id,
+                                bot_id,
+                                &telegram.chat_id,
+                                message_id,
+                                now,
+                            )?;
+                        }
                         let mut answer = record_callback_answer(conn, &route, now)?;
                         // A retryable failure (the fork's dialog could not be
                         // reached) keeps the button live for another tap; every
@@ -4954,6 +5040,26 @@ fn process_telegram_update_batch(
                         callback_query_id,
                         toast,
                     } => {
+                        if let (Some(message_id), Some(callback_id)) = (
+                            route_message_id,
+                            callback_query
+                                .get("data")
+                                .and_then(Value::as_str)
+                                .and_then(|d| d.strip_prefix("claude:")),
+                        ) {
+                            if let Some(approval_id) =
+                                crate::state::approval_id_for_callback(conn, callback_id)?
+                            {
+                                crate::state::record_approval_keyboard_message(
+                                    conn,
+                                    &approval_id,
+                                    bot_id,
+                                    &telegram.chat_id,
+                                    message_id,
+                                    now,
+                                )?;
+                            }
+                        }
                         // The tap gets its toast even though nothing changed;
                         // silence here left the client spinning for ~30s and
                         // then showing nothing at all.
@@ -5407,5 +5513,665 @@ mod tests {
         assert!(crate::state::checked_options(&conn, "q-cb-idem")
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn settled_approvals_collapse_buttons_across_decisions_reoffers_and_overnight_expiry() {
+        let _guard = crate::state::test_env_lock();
+        let conn = create_state_db_in_memory().unwrap();
+        let tg = TelegramConfig {
+            bot_token: "123:tok".into(),
+            chat_id: "chat-9".into(),
+            allowed_user_id: Some("42".into()),
+        };
+        let base = 1_800_000_000_000u64;
+
+        // 1. `allow` on a single message: tapped route is marked used, and the
+        //    collapsed single pill rides on an unused sibling route so a later
+        //    tap gets "这条请求已经处理过了。" rather than "这个按钮已经处理过了。".
+        crate::state::create_pending_approval(
+            &conn,
+            "ap-allow",
+            "conv-1",
+            "run_command",
+            "run_command: ls",
+            true,
+            base,
+            base + 600_000,
+        )
+        .unwrap();
+        crate::approvals::approval_answer_buttons(&conn, "chat-9", "conv-1", "ap-allow", base)
+            .unwrap();
+        conn.execute(
+            "UPDATE telegram_callback_routes SET message_id = 183 WHERE approval_id = 'ap-allow'",
+            [],
+        )
+        .unwrap();
+        let used_allow: String = conn
+            .query_row(
+                "SELECT callback_id FROM telegram_callback_routes
+                 WHERE approval_id = 'ap-allow' AND action = 'approve'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        mark_telegram_callback_route_used(&conn, &used_allow, base + 1_000).unwrap();
+        assert_eq!(
+            crate::state::record_approval_decision(&conn, "ap-allow", "allow", base + 1_000)
+                .unwrap(),
+            ApprovalAnswer::Recorded
+        );
+
+        // 2. `allow_session` on an approval that also had a `/threads` re-offer
+        //    card (messages 185 and 189): BOTH cards must collapse.
+        crate::state::create_pending_approval(
+            &conn,
+            "ap-session",
+            "conv-1",
+            "run_command",
+            "run_command: python3",
+            true,
+            base + 2_000,
+            base + 600_000,
+        )
+        .unwrap();
+        crate::approvals::approval_answer_buttons(
+            &conn,
+            "chat-9",
+            "conv-1",
+            "ap-session",
+            base + 2_000,
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE telegram_callback_routes SET message_id = 185 WHERE approval_id = 'ap-session'",
+            [],
+        )
+        .unwrap();
+        crate::approvals::approval_answer_buttons(
+            &conn,
+            "chat-9",
+            "conv-1",
+            "ap-session",
+            base + 3_000,
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE telegram_callback_routes SET message_id = 189
+             WHERE approval_id = 'ap-session' AND message_id IS NULL",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            crate::state::record_approval_decision(
+                &conn,
+                "ap-session",
+                "allow_session",
+                base + 4_000
+            )
+            .unwrap(),
+            ApprovalAnswer::Recorded
+        );
+
+        // 3. `deny`
+        crate::state::create_pending_approval(
+            &conn,
+            "ap-deny",
+            "conv-1",
+            "write_file",
+            "write_file: x",
+            true,
+            base + 5_000,
+            base + 600_000,
+        )
+        .unwrap();
+        crate::approvals::approval_answer_buttons(
+            &conn,
+            "chat-9",
+            "conv-1",
+            "ap-deny",
+            base + 5_000,
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE telegram_callback_routes SET message_id = 190 WHERE approval_id = 'ap-deny'",
+            [],
+        )
+        .unwrap();
+        crate::state::record_approval_decision(&conn, "ap-deny", "deny", base + 6_000).unwrap();
+
+        // 4. A 24h overnight approval created 24h + 1s before the sweep whose
+        //    24h deadline just passed 1s ago: must still be closed!
+        let overnight_created = base + 10_000;
+        let overnight_expires = overnight_created + 86_400_000;
+        let sweep_now = overnight_created + 86_401_000;
+        crate::state::create_pending_approval(
+            &conn,
+            "ap-overnight",
+            "conv-1",
+            "run_command",
+            "run_command: overnight",
+            true,
+            overnight_created,
+            overnight_expires,
+        )
+        .unwrap();
+        crate::approvals::approval_answer_buttons(
+            &conn,
+            "chat-9",
+            "conv-1",
+            "ap-overnight",
+            overnight_created,
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE telegram_callback_routes SET message_id = 191 WHERE approval_id = 'ap-overnight'",
+            [],
+        )
+        .unwrap();
+
+        // 5. An open approval with `expires_at == 0` (no deadline) must NOT be
+        //    mistaken for expired.
+        crate::state::create_pending_approval(
+            &conn,
+            "ap-no-deadline",
+            "conv-2",
+            "run_command",
+            "run_command: open",
+            false,
+            sweep_now - 1_000,
+            0,
+        )
+        .unwrap();
+        crate::approvals::approval_answer_buttons(
+            &conn,
+            "chat-9",
+            "conv-2",
+            "ap-no-deadline",
+            sweep_now - 1_000,
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE telegram_callback_routes SET message_id = 192 WHERE approval_id = 'ap-no-deadline'",
+            [],
+        )
+        .unwrap();
+
+        let _probe = self::api::outbound_probe::arm_acting(|| {});
+        let closed =
+            finalize_settled_question_messages(&conn, &tg, sweep_now, Duration::from_secs(1))
+                .unwrap();
+        assert_eq!(
+            closed, 4,
+            "4 settled approvals must close; open no-deadline stays open"
+        );
+
+        let sent = self::api::outbound_probe::sent();
+        let edits: Vec<(i64, String, String)> = sent
+            .iter()
+            .filter(|(m, _)| m == "editMessageReplyMarkup")
+            .map(|(_, p)| {
+                (
+                    p["message_id"].as_i64().unwrap(),
+                    p["reply_markup"]["inline_keyboard"][0][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
+                    p["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(edits.len(), 5, "{edits:?}");
+        assert_eq!(edits[0].0, 183);
+        assert_eq!(edits[0].1, "✅ 已允许");
+        assert_ne!(
+            edits[0].2,
+            format!("claude:{used_allow}"),
+            "collapsed status pill must ride on an unused sibling route"
+        );
+        // Tapping the collapsed pill on 183 TWICE through the full update
+        // batch dispatcher reports "这条请求已经处理过了。" both times (Sol r1 #1).
+        let cfg = DaemonConfig {
+            version: 1,
+            bridge_command: "tinyatb".into(),
+            events: "thread_waiting,thread_completed".into(),
+            telegram: Some(tg.clone()),
+            agy: Some(crate::config::AgyConfig::default()),
+            projects: vec![],
+        };
+        let bot_id = telegram_bot_id(&tg.bot_token);
+        let offset_key = format!("telegram_offset:{bot_id}");
+        let _ = test_callback_acks::take();
+        for (uid, qid) in [(9001i64, "cq-pill-1"), (9002, "cq-pill-2")] {
+            let upd = json!([{
+                "update_id": uid,
+                "callback_query": {
+                    "id": qid,
+                    "from": { "id": 42 },
+                    "message": { "message_id": 183, "chat": { "id": "chat-9" } },
+                    "data": edits[0].2
+                }
+            }]);
+            process_telegram_update_batch(
+                &conn,
+                &cfg,
+                &tg,
+                &bot_id,
+                &offset_key,
+                upd.as_array().unwrap(),
+                sweep_now + 100 + uid as u64,
+                Duration::from_secs(1),
+                None,
+                None,
+            )
+            .unwrap();
+        }
+        let acks = test_callback_acks::take();
+        assert_eq!(
+            acks,
+            vec![
+                ("cq-pill-1".into(), "这条请求已经处理过了。".into()),
+                ("cq-pill-2".into(), "这条请求已经处理过了。".into()),
+            ]
+        );
+
+        assert_eq!(edits[1].0, 185);
+        assert_eq!(edits[1].1, "🔁 已允许（本会话不再询问）");
+        assert_eq!(edits[2].0, 189);
+        assert_eq!(edits[2].1, "🔁 已允许（本会话不再询问）");
+        assert_eq!(edits[3].0, 190);
+        assert_eq!(edits[3].1, "❌ 已拒绝");
+        assert_eq!(edits[4].0, 191);
+        assert_eq!(edits[4].1, "⌛ 手机答复窗口已关闭");
+        assert!(!crate::state::approval_finalized(&conn, "ap-no-deadline").unwrap());
+
+        // Second sweep is a no-op.
+        assert_eq!(
+            finalize_settled_question_messages(&conn, &tg, sweep_now + 500, Duration::from_secs(1))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn approval_close_transient_failure_backs_off_and_resumes_per_message() {
+        let _guard = crate::state::test_env_lock();
+        let conn = create_state_db_in_memory().unwrap();
+        let tg = TelegramConfig {
+            bot_token: "123:tok".into(),
+            chat_id: "chat-9".into(),
+            allowed_user_id: Some("42".into()),
+        };
+        let base = 1_800_000_000_000u64;
+        crate::state::create_pending_approval(
+            &conn,
+            "ap-retry",
+            "conv-r",
+            "run_command",
+            "run_command: echo",
+            true,
+            base,
+            base + 600_000,
+        )
+        .unwrap();
+        crate::approvals::approval_answer_buttons(&conn, "chat-9", "conv-r", "ap-retry", base)
+            .unwrap();
+        conn.execute(
+            "UPDATE telegram_callback_routes SET message_id = 201 WHERE approval_id = 'ap-retry'",
+            [],
+        )
+        .unwrap();
+        crate::approvals::approval_answer_buttons(
+            &conn,
+            "chat-9",
+            "conv-r",
+            "ap-retry",
+            base + 500,
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE telegram_callback_routes SET message_id = 202
+             WHERE approval_id = 'ap-retry' AND message_id IS NULL",
+            [],
+        )
+        .unwrap();
+        // Message 201 already closed on an earlier wake; 202 hits a transient error.
+        let bot_id = telegram_bot_id(&tg.bot_token);
+        crate::state::mark_question_message_closed(
+            &conn,
+            201,
+            &crate::state::approval_keyboard_close_kind(&bot_id, "chat-9"),
+            base + 600,
+        )
+        .unwrap();
+        crate::state::record_approval_decision(&conn, "ap-retry", "allow", base + 1_000).unwrap();
+
+        {
+            let _down = self::api::outbound_probe::arm_failing();
+            assert_eq!(
+                finalize_settled_question_messages(
+                    &conn,
+                    &tg,
+                    base + 2_000,
+                    Duration::from_secs(1)
+                )
+                .unwrap(),
+                0
+            );
+        }
+        assert!(!crate::state::approval_finalized(&conn, "ap-retry").unwrap());
+
+        let _up = self::api::outbound_probe::arm_acting(|| {});
+        assert_eq!(
+            finalize_settled_question_messages(&conn, &tg, base + 3_000, Duration::from_secs(1))
+                .unwrap(),
+            0,
+            "backoff window must suppress immediate retry"
+        );
+        assert_eq!(
+            finalize_settled_question_messages(
+                &conn,
+                &tg,
+                base + 2_000 + crate::state::FINALIZE_RETRY_MS,
+                Duration::from_secs(1)
+            )
+            .unwrap(),
+            1
+        );
+        assert!(crate::state::approval_finalized(&conn, "ap-retry").unwrap());
+        let sent = self::api::outbound_probe::sent();
+        assert_eq!(sent.len(), 1, "only message 202 should be edited: {sent:?}");
+        assert_eq!(sent[0].1["message_id"], 202);
+    }
+
+    #[test]
+    fn approval_close_handles_chat_switch_and_duplicate_or_lost_response_cards() {
+        let _guard = crate::state::test_env_lock();
+        let conn = create_state_db_in_memory().unwrap();
+        let base = 1_800_000_000_000u64;
+
+        let tg = TelegramConfig {
+            bot_token: "123:tok".into(),
+            chat_id: "new-chat".into(),
+            allowed_user_id: Some("42".into()),
+        };
+        let bot_id = telegram_bot_id(&tg.bot_token);
+
+        // Foreign bot card on the SAME private `new-chat` must never be edited
+        // by `tg`'s token!
+        crate::state::create_pending_approval(
+            &conn,
+            "ap-foreign-bot",
+            "conv-s",
+            "run_command",
+            "run_command: oldbot",
+            true,
+            base,
+            base + 600_000,
+        )
+        .unwrap();
+        let fb_btns = crate::approvals::approval_answer_buttons(
+            &conn,
+            "new-chat",
+            "conv-s",
+            "ap-foreign-bot",
+            base,
+        )
+        .unwrap();
+        for b in &fb_btns {
+            update_telegram_callback_message_id(
+                &conn,
+                b["callbackId"].as_str().unwrap(),
+                "old-bot-id",
+                "new-chat",
+                77,
+                base + 50,
+            )
+            .unwrap();
+        }
+        crate::state::record_approval_decision(&conn, "ap-foreign-bot", "allow", base + 60)
+            .unwrap();
+
+        // Old chat and old bot already closed message_id 50.
+        crate::state::mark_question_message_closed(&conn, 50, "keyboard", base).unwrap();
+        crate::state::mark_question_message_closed(
+            &conn,
+            50,
+            &crate::state::approval_keyboard_close_kind(&bot_id, "old-chat"),
+            base,
+        )
+        .unwrap();
+        crate::state::mark_question_message_closed(
+            &conn,
+            50,
+            &crate::state::approval_keyboard_close_kind("old-bot-id", "new-chat"),
+            base,
+        )
+        .unwrap();
+
+        // Pre-queued approval created under `old-chat`, delivered after
+        // switching to `new-chat` onto 50 and retried onto 51, with all 3
+        // routes pre-spent (upgrade edge case).
+        crate::state::create_pending_approval(
+            &conn,
+            "ap-switch",
+            "conv-s",
+            "run_command",
+            "run_command: ls",
+            true,
+            base,
+            base + 600_000,
+        )
+        .unwrap();
+        let btns = crate::approvals::approval_answer_buttons(
+            &conn,
+            "old-chat",
+            "conv-s",
+            "ap-switch",
+            base,
+        )
+        .unwrap();
+        let cbs: Vec<String> = btns
+            .iter()
+            .map(|b| b["callbackId"].as_str().unwrap().to_string())
+            .collect();
+        for cb in &cbs {
+            update_telegram_callback_message_id(&conn, cb, &bot_id, "new-chat", 50, base + 100)
+                .unwrap();
+        }
+        for cb in &cbs {
+            update_telegram_callback_message_id(&conn, cb, &bot_id, "new-chat", 51, base + 200)
+                .unwrap();
+            mark_telegram_callback_route_used(&conn, cb, base + 250).unwrap();
+        }
+        crate::state::record_approval_decision(&conn, "ap-switch", "allow", base + 300).unwrap();
+
+        // Lost send-response card created >48h earlier and tapped now!
+        let two_days_ms = 48 * 60 * 60 * 1000u64;
+        crate::state::create_pending_approval(
+            &conn,
+            "ap-lost-resp",
+            "conv-s",
+            "run_command",
+            "run_command: date",
+            true,
+            base - two_days_ms,
+            base - two_days_ms + 600_000,
+        )
+        .unwrap();
+        crate::state::record_approval_decision(
+            &conn,
+            "ap-lost-resp",
+            "allow",
+            base - two_days_ms + 1_000,
+        )
+        .unwrap();
+        let lost_btns = crate::approvals::approval_answer_buttons(
+            &conn,
+            "new-chat",
+            "conv-s",
+            "ap-lost-resp",
+            base - two_days_ms,
+        )
+        .unwrap();
+        let lost_approve_cb = lost_btns[0]["callbackId"].as_str().unwrap();
+
+        let cfg = DaemonConfig {
+            version: 1,
+            bridge_command: "tinyatb".into(),
+            events: "thread_waiting,thread_completed".into(),
+            telegram: Some(tg.clone()),
+            agy: Some(crate::config::AgyConfig::default()),
+            projects: vec![],
+        };
+        let offset_key = format!("telegram_offset:{bot_id}");
+        let tap = json!([{
+            "update_id": 9100,
+            "callback_query": {
+                "id": "cq-lost-60",
+                "from": { "id": 42 },
+                "message": { "message_id": 60, "chat": { "id": "new-chat" } },
+                "data": format!("claude:{lost_approve_cb}")
+            }
+        }]);
+        process_telegram_update_batch(
+            &conn,
+            &cfg,
+            &tg,
+            &bot_id,
+            &offset_key,
+            tap.as_array().unwrap(),
+            base + 500,
+            Duration::from_secs(1),
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Chat A -> B -> A ping-pong: card 81 in `old-chat` and re-offer 82 in
+        // `new-chat`, finalized in `new-chat`, then switched back to `old-chat`.
+        crate::state::create_pending_approval(
+            &conn,
+            "ap-ab",
+            "conv-s",
+            "run_command",
+            "run_command: pwd",
+            true,
+            base + 450,
+            base + 600_000,
+        )
+        .unwrap();
+        let ab1 = crate::approvals::approval_answer_buttons(
+            &conn,
+            "old-chat",
+            "conv-s",
+            "ap-ab",
+            base + 450,
+        )
+        .unwrap();
+        for b in &ab1 {
+            update_telegram_callback_message_id(
+                &conn,
+                b["callbackId"].as_str().unwrap(),
+                &bot_id,
+                "old-chat",
+                81,
+                base + 460,
+            )
+            .unwrap();
+        }
+        let ab2 = crate::approvals::approval_answer_buttons(
+            &conn,
+            "new-chat",
+            "conv-s",
+            "ap-ab",
+            base + 470,
+        )
+        .unwrap();
+        for b in &ab2 {
+            update_telegram_callback_message_id(
+                &conn,
+                b["callbackId"].as_str().unwrap(),
+                &bot_id,
+                "new-chat",
+                82,
+                base + 480,
+            )
+            .unwrap();
+        }
+        crate::state::record_approval_decision(&conn, "ap-ab", "allow", base + 490).unwrap();
+
+        let _probe = self::api::outbound_probe::arm_acting(|| {});
+        let closed =
+            finalize_settled_question_messages(&conn, &tg, base + 600, Duration::from_secs(1))
+                .unwrap();
+        assert_eq!(closed, 3);
+        let sent_edits: Vec<(i64, String)> = self::api::outbound_probe::sent()
+            .iter()
+            .filter(|(m, _)| m == "editMessageReplyMarkup")
+            .map(|(_, p)| {
+                (
+                    p["message_id"].as_i64().unwrap(),
+                    p["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+                        .as_str()
+                        .unwrap()
+                        .to_string(),
+                )
+            })
+            .collect();
+        let edited_ids: Vec<i64> = sent_edits.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            edited_ids,
+            vec![60, 50, 51, 82],
+            "foreign bot 77 untouched; new-chat cards 60, 50, 51, 82 closed"
+        );
+
+        // Verify unspent status pill on 50 answers "这条请求已经处理过了。"
+        let _ = test_callback_acks::take();
+        let pill_tap = json!([{
+            "update_id": 9101,
+            "callback_query": {
+                "id": "cq-unspent-50",
+                "from": { "id": 42 },
+                "message": { "message_id": 50, "chat": { "id": "new-chat" } },
+                "data": sent_edits[1].1
+            }
+        }]);
+        process_telegram_update_batch(
+            &conn,
+            &cfg,
+            &tg,
+            &bot_id,
+            &offset_key,
+            pill_tap.as_array().unwrap(),
+            base + 700,
+            Duration::from_secs(1),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            test_callback_acks::take(),
+            vec![("cq-unspent-50".into(), "这条请求已经处理过了。".into())]
+        );
+
+        // Switch back to `old-chat`: card 81 must now re-open and close!
+        let tg_old = TelegramConfig {
+            chat_id: "old-chat".into(),
+            ..tg
+        };
+        let closed_back =
+            finalize_settled_question_messages(&conn, &tg_old, base + 800, Duration::from_secs(1))
+                .unwrap();
+        assert_eq!(closed_back, 1);
+        let back_ids: Vec<i64> = self::api::outbound_probe::sent()
+            .iter()
+            .filter(|(m, _)| m == "editMessageReplyMarkup")
+            .map(|(_, p)| p["message_id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(back_ids, vec![60, 50, 51, 82, 81]);
     }
 }

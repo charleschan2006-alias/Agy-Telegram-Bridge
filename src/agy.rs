@@ -274,7 +274,7 @@ pub(crate) fn get_away_mode(conn: &Connection) -> Result<Value> {
         "awaySessionId": away_session_id,
         "notificationsEnabled": away
     });
-    write_remote_mode_status(&state)?;
+    write_remote_mode_status(conn, &state)?;
     Ok(state)
 }
 
@@ -307,11 +307,14 @@ pub(crate) fn set_away_mode(conn: &Connection, away: bool, now: u64) -> Result<V
             "clearedPendingNotifications": cleared_pending
         })
     };
-    write_remote_mode_status(&state)?;
+    write_remote_mode_status(conn, &state)?;
     Ok(state)
 }
 
-fn write_remote_mode_status(state: &Value) -> Result<()> {
+fn write_remote_mode_status(conn: &Connection, state: &Value) -> Result<()> {
+    if conn.path().map_or(true, str::is_empty) {
+        return Ok(());
+    }
     #[cfg(test)]
     if env::var_os("TINYATB_STATE_DIR").is_none() {
         return Ok(());
