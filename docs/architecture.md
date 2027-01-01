@@ -12,7 +12,7 @@
 | 后端可执行文件环境变量 | `CLAUDE_BIN` | `AGY_BIN`（优先权威覆盖，回退 `~/.local/bin/agy`、`~/.gemini/bin/agy`、`PATH`） |
 | 无头回合环境令牌 | `TINYCTB_BRIDGE_TURN` | `TINYATB_BRIDGE_TURN`（经 `agy 1.6.1` 真机验证可传入钩子子进程） |
 | 钩子配置文件与结构 | `~/.claude/settings.json`（`hooks.<Event>` 分组数组） | `~/.gemini/config/hooks.json`（顶层具名键 `"tinyatb"`：`SessionStart`/`Stop`/`PreInvocation` 为扁平数组，`PreToolUse`/`PostToolUse` 为带正则 `matcher` 的分组数组） |
-| Hook 标准输出解析 | 宽松 JSON（忽略未知字段，`hookSpecificOutput`） | **严格 protojson**（未知顶层键会导致反序列化报错并 fail open；`hook-event` 恒输出 `{}`，`PreToolUse` 仅输出 `{"decision": "allow"}` / `{"decision": "deny", "reason": "..."}` / `{}`） |
+| Hook 标准输出解析 | 宽松 JSON（忽略未知字段，`hookSpecificOutput`） | **严格 protojson**（未知顶层键会导致反序列化报错并 fail open；`hook-event` 输出 `{}` 或在 `/away` 检测到漏调 `ask_question` 时单回合至多一次输出 `{"decision": "continue", "reason": "..."}`，`PreToolUse` 仅输出 `{"decision": "allow"}` / `{"decision": "deny", "reason": "..."}` / `{}`） |
 | 会话转录与元数据 | `~/.claude/projects/*/<id>.jsonl` | `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl` + 只读 `conversation_summaries.db` + `annotations/<id>.pbtxt`（`/rename` 标题） |
 | 子代理过滤 | `isSidechain: true` | Hook 层过滤 `rootConversationId != conversationId`；扫描层过滤 `nesting_depth > 0` 或非空 `parent_conversation_id` |
 | 无头续聊命令 | `claude -p ... --resume <id> --output-format json` | `agy -p "telegram：..." --conversation <id> --output-format json --disable-slash-commands` |

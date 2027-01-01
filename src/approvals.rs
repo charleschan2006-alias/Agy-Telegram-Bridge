@@ -163,10 +163,25 @@ fn extract_tool_call_id(payload: &Value) -> Option<String> {
 // ---------------------------------------------------------------------------
 // PreInvocation away-mode coaching (`prompt-context`)
 
+pub(crate) const AWAY_MODE_PROMPT_CONTEXT: &str = "[tinyATB away mode] The user is currently away and receiving notifications on Telegram. When you need choices, confirmation, or decisions from the user, you MUST invoke the `ask_question` tool in that same response with clear options rather than asking in plain prose, so they can answer via Telegram buttons or polls. Never end a response with a lead-in like '请确认：' or '请在下方选择：' without actually emitting the `ask_question` tool call.";
+pub(crate) const BACK_MODE_PROMPT_CONTEXT: &str = "[tinyATB back mode] The user is back at the computer (away mode is off). Previous tinyATB away-mode instructions in this conversation no longer apply; follow normal interaction rules.";
+pub(crate) const PRINT_MODE_PROMPT_CONTEXT: &str = "[tinyATB print mode] Running a non-interactive `-p` print turn without an interactive UI. Previous tinyATB away-mode instructions in this conversation no longer apply; answer directly without calling `ask_question`.";
+pub(crate) const HEADLESS_REPLY_MODE_PROMPT_CONTEXT: &str = "[tinyATB headless reply mode] Running a headless Telegram reply (`-p`) turn. Previous tinyATB away-mode rules forcing `ask_question` do not apply unless you genuinely need a follow-up choice from the user.";
+
+fn inject_prompt_context_message(message: &str) -> Value {
+    json!({
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": message
+                }
+            }
+        ],
+        "terminationBehavior": ""
+    })
+}
+
 pub(crate) fn run_prompt_context<R: Read>(reader: &mut R) -> Value {
-    if std::env::var_os(BRIDGE_TURN_ENV).is_some() || !away_mode_active() {
-        return no_opinion();
-    }
     let Ok(payload) = read_hook_payload(reader) else {
         return no_opinion();
     };
@@ -191,16 +206,53 @@ pub(crate) fn run_prompt_context<R: Read>(reader: &mut R) -> Value {
             return no_opinion();
         }
     }
-    json!({
-        "injectSteps": [
-            {
-                "systemMessage": {
-                    "systemMessage": "[tinyATB away mode] The user is currently away and receiving notifications on Telegram. When you need choices or decisions from the user, prefer calling `ask_question` with clear options rather than asking in plain prose, so they can answer via Telegram buttons or polls."
-                }
-            }
-        ],
-        "terminationBehavior": ""
-    })
+
+    let is_bridge_turn = std::env::var_os(BRIDGE_TURN_ENV).is_some();
+    let is_manual_print = !is_bridge_turn && crate::agy::owning_agy_is_noninteractive();
+    let is_away = away_mode_active();
+
+    let current_mode = if !is_away {
+        crate::agy::CoachingMode::InteractiveBack
+    } else if is_manual_print {
+        crate::agy::CoachingMode::ManualPrint
+    } else if is_bridge_turn {
+        crate::agy::CoachingMode::HeadlessReply
+    } else {
+        crate::agy::CoachingMode::InteractiveAway
+    };
+
+    if current_mode == crate::agy::CoachingMode::InteractiveAway {
+        return inject_prompt_context_message(AWAY_MODE_PROMPT_CONTEXT);
+    }
+
+    // `PreInvocation` `systemMessage` steps persist in `transcript.jsonl` across
+    // turns. Whenever a session already carries a prior `[tinyATB ... mode]`
+    // directive from a different mode (e.g. `Away -> ManualPrint -> Back` or
+    // `Away -> ManualPrint -> HeadlessReply`), emit a one-time superseding
+    // notice for `current_mode` so neither stale away-mode forcing nor stale
+    // print-mode suppression leaks into subsequent turns.
+    let last_mode = crate::agy::resolve_hook_transcript_path(&payload, &conv_id)
+        .and_then(|path| crate::agy::last_transcript_coaching_mode(&path));
+    let Some(prev_mode) = last_mode else {
+        return no_opinion();
+    };
+    if prev_mode == current_mode {
+        return no_opinion();
+    }
+    match current_mode {
+        crate::agy::CoachingMode::InteractiveBack => {
+            inject_prompt_context_message(BACK_MODE_PROMPT_CONTEXT)
+        }
+        crate::agy::CoachingMode::ManualPrint => {
+            inject_prompt_context_message(PRINT_MODE_PROMPT_CONTEXT)
+        }
+        crate::agy::CoachingMode::HeadlessReply => {
+            inject_prompt_context_message(HEADLESS_REPLY_MODE_PROMPT_CONTEXT)
+        }
+        crate::agy::CoachingMode::InteractiveAway => {
+            inject_prompt_context_message(AWAY_MODE_PROMPT_CONTEXT)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2295,6 +2347,7 @@ mod tests {
             .as_str()
             .expect("nested systemMessage string");
         assert!(sys_msg.contains("ask_question"), "{sys_msg}");
+        assert!(sys_msg.contains("Never end a response"), "{sys_msg}");
 
         let p1 = r#"{"conversationId":"c1","rootConversationId":"c1","invocationNum":1}"#;
         let out1 = run_prompt_context(&mut p1.as_bytes());
@@ -2302,6 +2355,109 @@ mod tests {
 
         let sub = r#"{"conversationId":"sub-2","rootConversationId":"c1","invocationNum":0}"#;
         assert_eq!(run_prompt_context(&mut sub.as_bytes()), json!({}));
+
+        std::env::set_var("TINYATB_TEST_NONINTERACTIVE_AGY", "1");
+        assert_eq!(
+            run_prompt_context(&mut p0.as_bytes()),
+            json!({}),
+            "fresh one-shot agy -p without prior away coaching must inject nothing"
+        );
+        std::env::remove_var("TINYATB_TEST_NONINTERACTIVE_AGY");
+
+        // Once `[tinyATB away mode]` has been persisted into `transcript.jsonl`,
+        // switching to `/back` or resuming via `agy -p` must emit a one-time
+        // superseding notice, and stay silent once superseded.
+        let transcript = root.join("transcript.jsonl");
+        let payload_with_tx = json!({
+            "conversationId": "c1",
+            "rootConversationId": "c1",
+            "invocationNum": 0,
+            "transcriptPath": transcript.display().to_string()
+        })
+        .to_string();
+        std::fs::write(
+            &transcript,
+            format!(
+                "{}\n",
+                json!({"type":"SYSTEM_MESSAGE","content":format!("<SYSTEM_MESSAGE>{AWAY_MODE_PROMPT_CONTEXT}</SYSTEM_MESSAGE>")})
+            ),
+        )
+        .unwrap();
+
+        crate::agy::set_away_mode(&conn, false, 2000).unwrap();
+        let back_out = run_prompt_context(&mut payload_with_tx.as_bytes());
+        let back_msg = back_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .expect("superseding back notice");
+        assert!(back_msg.contains("[tinyATB back mode]"), "{back_msg}");
+
+        std::fs::write(
+            &transcript,
+            format!(
+                "{}\n{}\n",
+                json!({"type":"SYSTEM_MESSAGE","content":format!("<SYSTEM_MESSAGE>{AWAY_MODE_PROMPT_CONTEXT}</SYSTEM_MESSAGE>")}),
+                json!({"type":"SYSTEM_MESSAGE","content":format!("<SYSTEM_MESSAGE>{back_msg}</SYSTEM_MESSAGE>")}),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            run_prompt_context(&mut payload_with_tx.as_bytes()),
+            json!({}),
+            "already-superseded transcript must not re-inject on subsequent /back turns"
+        );
+
+        // Resuming an away-coached transcript via manual `-p` while away is ON:
+        crate::agy::set_away_mode(&conn, true, 3000).unwrap();
+        std::fs::write(
+            &transcript,
+            format!(
+                "{}\n",
+                json!({"type":"SYSTEM_MESSAGE","content":format!("<SYSTEM_MESSAGE>{AWAY_MODE_PROMPT_CONTEXT}</SYSTEM_MESSAGE>")})
+            ),
+        )
+        .unwrap();
+        std::env::set_var("TINYATB_TEST_NONINTERACTIVE_AGY", "1");
+        let print_out = run_prompt_context(&mut payload_with_tx.as_bytes());
+        std::env::remove_var("TINYATB_TEST_NONINTERACTIVE_AGY");
+        let print_msg = print_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .expect("superseding print notice");
+        assert!(print_msg.contains("[tinyATB print mode]"), "{print_msg}");
+
+        // Transitioning AFTER manual `-p` (`[tinyATB print mode]`) into `/back`
+        // interactive TUI or a Telegram `BRIDGE_TURN_ENV` headless reply must
+        // supersede the print-mode "without calling ask_question" directive too:
+        std::fs::write(
+            &transcript,
+            format!(
+                "{}\n{}\n",
+                json!({"type":"SYSTEM_MESSAGE","content":format!("<SYSTEM_MESSAGE>{AWAY_MODE_PROMPT_CONTEXT}</SYSTEM_MESSAGE>")}),
+                json!({"type":"SYSTEM_MESSAGE","content":format!("<SYSTEM_MESSAGE>{print_msg}</SYSTEM_MESSAGE>")}),
+            ),
+        )
+        .unwrap();
+
+        std::env::set_var(BRIDGE_TURN_ENV, "turn-after-print");
+        let headless_out = run_prompt_context(&mut payload_with_tx.as_bytes());
+        std::env::remove_var(BRIDGE_TURN_ENV);
+        let headless_msg = headless_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .expect("superseding headless reply notice after print mode");
+        assert!(
+            headless_msg.contains("[tinyATB headless reply mode]"),
+            "{headless_msg}"
+        );
+
+        crate::agy::set_away_mode(&conn, false, 4000).unwrap();
+        let back_after_print = run_prompt_context(&mut payload_with_tx.as_bytes());
+        let back_after_print_msg = back_after_print["injectSteps"][0]["systemMessage"]
+            ["systemMessage"]
+            .as_str()
+            .expect("superseding back notice after print mode");
+        assert!(
+            back_after_print_msg.contains("[tinyATB back mode]"),
+            "{back_after_print_msg}"
+        );
 
         std::env::remove_var("TINYATB_STATE_DIR");
         let _ = std::fs::remove_dir_all(&root);

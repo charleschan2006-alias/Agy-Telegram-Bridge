@@ -51,7 +51,10 @@ directly with Antigravity's documented local surfaces:
    - `SessionStart` & `Stop` (flat handlers) → `tinyatb hook-event` (spools
      events atomically under `~/.tinyatb/events/`, filters out child subagents
      where `rootConversationId != conversationId`, binds `/new` turns to their
-     minted `conversationId`, and emits strict `{}` protojson on `stdout`).
+     minted `conversationId`, and emits strict protojson on `stdout`: `{}` by
+     default, or `{"decision": "continue", "reason": "..."}` once per turn in
+     `/away` mode when the model stops after a colon-ended choice lead-in
+     without invoking `ask_question`).
    - `PreInvocation` (flat handler) → `tinyatb prompt-context` (on
      `invocationNum == 0` in away mode, injects a `systemMessage` encouraging
      `agy` to ask user choices through `ask_question`).

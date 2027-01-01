@@ -325,14 +325,22 @@ fn run() -> Result<i32> {
             }
         },
         Commands::HookEvent => {
-            // Antigravity parses hook stdout with strict protojson: always emit `{}`
-            // on stdout and send diagnostics to stderr so deserialization never fails.
+            // Antigravity parses hook stdout with strict protojson (`{}` or
+            // `StopHookResult` `{"decision":"continue","reason":"..."}`): always
+            // emit valid JSON on stdout and send diagnostics to stderr.
             let now = now_millis().unwrap_or(0);
             let stdin = std::io::stdin();
-            if let Err(error) = write_hook_event_from_reader(&mut stdin.lock(), now) {
-                eprintln!("tinyatb: hook-event failed: {error:#}");
-            }
-            println!("{{}}");
+            let result = match write_hook_event_from_reader(&mut stdin.lock(), now) {
+                Ok(value) => value,
+                Err(error) => {
+                    eprintln!("tinyatb: hook-event failed: {error:#}");
+                    json!({})
+                }
+            };
+            println!(
+                "{}",
+                serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_string())
+            );
         }
         Commands::ApprovalGate => {
             // Runs inside Antigravity (agy) before every tool call: it must never
@@ -739,6 +747,8 @@ const RESET_RUNTIME_FILES: &[&str] = &[
     "input-listener.json",
     "input-activity.json",
     "input-listener.pids",
+    "auto-recover.json",
+    "auto-recover.lock",
 ];
 
 fn has_content_verified_tinyatb_ownership(state_dir: &std::path::Path) -> bool {

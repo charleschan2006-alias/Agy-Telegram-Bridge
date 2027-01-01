@@ -5,13 +5,15 @@
 //! supervised headless turns via detached `agy -p` processes.
 
 use anyhow::{bail, Context, Result};
+use fs2::FileExt;
 use notify::Watcher;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::fs;
-use std::io::{ErrorKind, Read};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -355,6 +357,15 @@ pub(crate) struct TranscriptSummary {
     pub(crate) cwd: Option<String>,
     pub(crate) last_assistant_text: Option<String>,
     pub(crate) full_last_assistant_text: Option<String>,
+    pub(crate) last_assistant_step_index: Option<i64>,
+    pub(crate) last_assistant_created_at: Option<String>,
+    pub(crate) last_assistant_truncated: bool,
+    pub(crate) after_auto_recover: bool,
+    pub(crate) post_auto_recover_full_text: Option<String>,
+    pub(crate) post_auto_recover_step_index: Option<i64>,
+    pub(crate) post_auto_recover_created_at: Option<String>,
+    pub(crate) post_auto_recover_truncated: bool,
+    pub(crate) unhydrated_truncation: bool,
     pub(crate) pending_tool_use: Option<String>,
     pub(crate) last_record_type: Option<String>,
     pub(crate) last_record_at: Option<u64>,
@@ -905,14 +916,16 @@ pub(crate) fn parse_transcript_summary(path: &Path, now: u64) -> Result<Transcri
 
     let mut summary = parse_transcript_summary_uncached(path, now)?;
     if let Some(fp) = fingerprint {
-        let mut guard = TRANSCRIPT_SUMMARY_CACHE
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let cache = guard.get_or_insert_with(HashMap::new);
-        if cache.len() >= TRANSCRIPT_SUMMARY_CACHE_MAX {
-            cache.clear();
+        if !summary.unhydrated_truncation {
+            let mut guard = TRANSCRIPT_SUMMARY_CACHE
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let cache = guard.get_or_insert_with(HashMap::new);
+            if cache.len() >= TRANSCRIPT_SUMMARY_CACHE_MAX {
+                cache.clear();
+            }
+            cache.insert(path.to_path_buf(), (fp, summary.clone()));
         }
-        cache.insert(path.to_path_buf(), (fp, summary.clone()));
     }
 
     if let Some(title) = annotation_title.or_else(|| db_row.as_ref().and_then(|r| r.title.clone()))
@@ -943,6 +956,7 @@ pub(crate) fn parse_transcript_summary_up_to(
                 file.take(limit).read_to_end(&mut buf)?;
                 let raw = String::from_utf8_lossy(&buf);
                 let mut summary = parse_transcript_summary_str(&raw, now);
+                hydrate_truncated_summary_from_full(path, &mut summary, false);
                 let session_id = session_id_from_transcript_path(path);
                 let annotation_title = session_id.as_deref().and_then(read_annotation_title);
                 let db_row = session_id.as_deref().and_then(lookup_summary_db_row);
@@ -968,12 +982,15 @@ fn parse_transcript_summary_uncached(path: &Path, now: u64) -> Result<Transcript
             path.display()
         )
     })?;
-    Ok(parse_transcript_summary_str(&raw, now))
+    let mut summary = parse_transcript_summary_str(&raw, now);
+    hydrate_truncated_summary_from_full(path, &mut summary, true);
+    Ok(summary)
 }
 
 fn parse_transcript_summary_str(raw: &str, now: u64) -> TranscriptSummary {
     let mut summary = TranscriptSummary::default();
     let mut fallback_title: Option<String> = None;
+    let mut prev_turn_ended = true;
 
     for line in raw.lines() {
         let line = line.trim();
@@ -1025,25 +1042,88 @@ fn parse_transcript_summary_str(raw: &str, now: u64) -> TranscriptSummary {
                 // the previous turn's answer as this turn's result.
                 summary.last_assistant_text = None;
                 summary.full_last_assistant_text = None;
+                summary.last_assistant_step_index = None;
+                summary.last_assistant_created_at = None;
+                summary.last_assistant_truncated = false;
+                summary.after_auto_recover = false;
+                summary.post_auto_recover_full_text = None;
+                summary.post_auto_recover_step_index = None;
+                summary.post_auto_recover_created_at = None;
+                summary.post_auto_recover_truncated = false;
                 summary.pending_tool_use = None;
                 summary.last_record_type = Some("user".to_string());
+                prev_turn_ended = false;
+            }
+            "SYSTEM_MESSAGE" => {
+                let content = record.get("content").and_then(Value::as_str).unwrap_or("");
+                if content.contains("[Message] timestamp=") && prev_turn_ended {
+                    // Async wakeup starting a new turn after an idle/completed
+                    // turn (mid-turn background notifications arriving right
+                    // after GENERIC tool results keep `prev_turn_ended == false`
+                    // so they do not wipe in-turn state).
+                    summary.last_assistant_text = None;
+                    summary.full_last_assistant_text = None;
+                    summary.last_assistant_step_index = None;
+                    summary.last_assistant_created_at = None;
+                    summary.last_assistant_truncated = false;
+                    summary.after_auto_recover = false;
+                    summary.post_auto_recover_full_text = None;
+                    summary.post_auto_recover_step_index = None;
+                    summary.post_auto_recover_created_at = None;
+                    summary.post_auto_recover_truncated = false;
+                    summary.pending_tool_use = None;
+                    summary.last_record_type = Some("user".to_string());
+                    prev_turn_ended = false;
+                } else if content.contains(AUTO_RECOVER_MARKER) {
+                    // Everything before `[tinyATB auto-recover]` was already
+                    // spooled on Stop #1; Stop #2 must only push new assistant
+                    // output (or errors) produced after the recovery boundary.
+                    summary.after_auto_recover = true;
+                    summary.post_auto_recover_full_text = None;
+                    summary.post_auto_recover_step_index = None;
+                    summary.post_auto_recover_created_at = None;
+                    summary.post_auto_recover_truncated = false;
+                    summary.pending_tool_use = None;
+                    prev_turn_ended = false;
+                }
             }
             "PLANNER_RESPONSE" => {
+                let has_tools = record
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| !arr.is_empty());
                 if let Some(content) = record.get("content").and_then(Value::as_str) {
                     let trimmed = content.trim();
                     if !trimmed.is_empty() {
+                        let is_truncated = record
+                            .get("truncated_fields")
+                            .and_then(Value::as_array)
+                            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("content")));
+                        let step_idx = record.get("step_index").and_then(Value::as_i64);
+                        let created_at = ts_str.map(str::to_string);
                         summary.last_assistant_text =
                             Some(truncate_chars(trimmed, MAX_PREVIEW_CHARS));
-                        summary.full_last_assistant_text =
-                            Some(truncate_chars(trimmed, MAX_FULL_ANSWER_CHARS));
+                        let full = truncate_chars(trimmed, MAX_FULL_ANSWER_CHARS);
+                        if summary.after_auto_recover {
+                            summary.post_auto_recover_full_text = Some(full.clone());
+                            summary.post_auto_recover_step_index = step_idx;
+                            summary.post_auto_recover_created_at = created_at.clone();
+                            summary.post_auto_recover_truncated = is_truncated;
+                        }
+                        summary.full_last_assistant_text = Some(full);
+                        summary.last_assistant_step_index = step_idx;
+                        summary.last_assistant_created_at = created_at;
+                        summary.last_assistant_truncated = is_truncated;
                     }
                 }
                 summary.pending_tool_use = summarize_agy_tool_calls(record.get("tool_calls"));
                 summary.last_record_type = Some("assistant".to_string());
+                prev_turn_ended = !has_tools;
             }
             "GENERIC" => {
                 // A tool execution result step resolves the previous tool call.
                 summary.pending_tool_use = None;
+                prev_turn_ended = false;
             }
             _ => {}
         }
@@ -1210,6 +1290,993 @@ fn detect_owning_agy_pid() -> Option<u32> {
     }
 }
 
+pub(crate) const AUTO_RECOVER_MARKER: &str = "[tinyATB auto-recover]";
+const AUTO_RECOVER_REASON: &str = "[tinyATB auto-recover] You ended your message with a choice or confirmation lead-in ending in a colon without invoking `ask_question`, so no option buttons were shown to the user. Invoke `ask_question` immediately now with clear options (do not repeat the preceding report).";
+const TRANSCRIPT_TAIL_SCAN_BYTES: u64 = 512 * 1024;
+const AUTO_RECOVER_STAMP_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+const AUTO_RECOVER_STAMP_MAX_ENTRIES: usize = 64;
+
+/// Pure check on `agy` argv tokens (`args[0]` is the executable path): true
+/// when the process was invoked in one-shot non-interactive print mode (`-p`,
+/// `--print`, `--prompt`), where interactive `ask_question` dialogs are not
+/// available.
+pub(crate) fn argv_has_noninteractive_prompt_flag(args: &[&str]) -> bool {
+    let mut iter = args.iter().copied().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "-p" | "--print" | "-print" | "--prompt" | "-prompt")
+            || arg.starts_with("-p=")
+            || arg.starts_with("--print=")
+            || arg.starts_with("-print=")
+            || arg.starts_with("--prompt=")
+            || arg.starts_with("-prompt=")
+        {
+            return true;
+        }
+        // Skip the value token of flags that consume a separate argument so e.g.
+        // `agy -i "-p"` (interactive initial prompt literally "-p") is not
+        // misclassified as print mode.
+        if matches!(
+            arg,
+            "--add-dir"
+                | "-add-dir"
+                | "--agent"
+                | "-agent"
+                | "--conversation"
+                | "-conversation"
+                | "--effort"
+                | "-effort"
+                | "--hub-port"
+                | "-hub-port"
+                | "-i"
+                | "--prompt-interactive"
+                | "-prompt-interactive"
+                | "--input-format"
+                | "-input-format"
+                | "--json-schema"
+                | "-json-schema"
+                | "--log-file"
+                | "-log-file"
+                | "--mode"
+                | "-mode"
+                | "--model"
+                | "-model"
+                | "--output-format"
+                | "-output-format"
+                | "--print-timeout"
+                | "-print-timeout"
+                | "--project"
+                | "-project"
+                | "-r"
+                | "--resume"
+                | "-resume"
+                | "--settings"
+                | "-settings"
+        ) {
+            let _ = iter.next();
+        }
+    }
+    false
+}
+
+/// Parse exact NUL-delimited `argv[0..argc]` from a macOS `sysctl`
+/// `CTL_KERN` / `KERN_PROCARGS2` buffer (`i32 argc` in native endian, followed
+/// by `exec_path\0`, NUL alignment padding, and `argc` NUL-terminated argv
+/// strings). Unlike `ps -o args=`, this preserves exact argument boundaries
+/// even when interactive prompt text itself contains `-p`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn parse_macos_kern_procargs2(buf: &[u8]) -> Option<Vec<String>> {
+    if buf.len() < 5 {
+        return None;
+    }
+    let argc_raw = i32::from_ne_bytes(buf[0..4].try_into().ok()?);
+    if argc_raw <= 0 || argc_raw > 4096 {
+        return None;
+    }
+    let argc = argc_raw as usize;
+
+    // Skip `exec_path\0` and any NUL padding bytes up to `argv[0]`.
+    let exec_nul = buf[4..].iter().position(|b| *b == 0)?;
+    let mut pos = 4 + exec_nul + 1;
+    while pos < buf.len() && buf[pos] == 0 {
+        pos += 1;
+    }
+    if pos >= buf.len() {
+        return None;
+    }
+
+    let mut args = Vec::with_capacity(argc.min(32));
+    for _ in 0..argc {
+        if pos >= buf.len() {
+            break;
+        }
+        let end = buf[pos..]
+            .iter()
+            .position(|b| *b == 0)
+            .map(|rel| pos + rel)
+            .unwrap_or(buf.len());
+        let arg = std::str::from_utf8(&buf[pos..end]).ok()?;
+        args.push(arg.to_string());
+        pos = end + 1;
+    }
+    (!args.is_empty()).then_some(args)
+}
+
+#[cfg(all(not(test), target_os = "macos"))]
+fn macos_pid_argv(pid: u32) -> Option<Vec<String>> {
+    let Ok(pid_i32) = libc::c_int::try_from(pid) else {
+        return None;
+    };
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid_i32];
+    let mut size: libc::size_t = 0;
+    let rc1 = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc1 != 0 || size == 0 || size > 1024 * 1024 {
+        return None;
+    }
+    let mut alloc_size: libc::size_t = size.saturating_add(64);
+    let mut buf = vec![0u8; alloc_size];
+    let rc2 = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            &mut alloc_size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc2 != 0 || alloc_size == 0 {
+        return None;
+    }
+    parse_macos_kern_procargs2(&buf[..alloc_size.min(buf.len())])
+}
+
+#[cfg(all(not(test), target_os = "macos"))]
+fn macos_parent_pid(pid: u32) -> Option<u32> {
+    let out = Command::new("ps")
+        .args(["-o", "ppid=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u32>()
+        .ok()
+}
+
+fn is_agy_executable_name(prog: &str) -> bool {
+    let base = Path::new(prog)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(prog);
+    base == "agy" || base.starts_with("antigravity")
+}
+
+pub(crate) fn owning_agy_is_noninteractive() -> bool {
+    if env::var("AGY_CLI_NONINTERACTIVE_HEADLESS")
+        .ok()
+        .is_some_and(|v| {
+            let t = v.trim();
+            !t.is_empty() && t != "0"
+        })
+    {
+        return true;
+    }
+    #[cfg(test)]
+    {
+        env::var("TINYATB_TEST_NONINTERACTIVE_AGY").ok().as_deref() == Some("1")
+    }
+    #[cfg(not(test))]
+    {
+        #[cfg(target_os = "linux")]
+        {
+            let Some(pid) = detect_owning_agy_pid() else {
+                return false;
+            };
+            let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) else {
+                return false;
+            };
+            let mut parts: Vec<&str> = raw
+                .split(|b| *b == 0)
+                .filter_map(|s| std::str::from_utf8(s).ok())
+                .collect();
+            while parts.last().is_some_and(|s| s.is_empty()) {
+                parts.pop();
+            }
+            let Some(prog) = parts.first().copied() else {
+                return false;
+            };
+            if !is_agy_executable_name(prog) {
+                return false;
+            }
+            argv_has_noninteractive_prompt_flag(&parts)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut pid = unsafe { libc::getppid() } as u32;
+            for _ in 0..4 {
+                if pid <= 1 {
+                    break;
+                }
+                if let Some(words) = macos_pid_argv(pid) {
+                    if is_agy_executable_name(&words[0]) {
+                        let refs: Vec<&str> = words.iter().map(String::as_str).collect();
+                        return argv_has_noninteractive_prompt_flag(&refs);
+                    }
+                }
+                let Some(ppid) = macos_parent_pid(pid) else {
+                    break;
+                };
+                pid = ppid;
+            }
+            false
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            false
+        }
+    }
+}
+
+fn ends_inside_unclosed_code_fence(text: &str) -> bool {
+    let mut active_fence: Option<(char, usize)> = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let fence_char = if trimmed.starts_with("```") {
+            Some('`')
+        } else if trimmed.starts_with("~~~") {
+            Some('~')
+        } else {
+            None
+        };
+        let Some(ch) = fence_char else {
+            continue;
+        };
+        let count = trimmed.chars().take_while(|c| *c == ch).count();
+        let rest = &trimmed[count * ch.len_utf8()..];
+        match active_fence {
+            None => {
+                if ch != '`' || !rest.contains('`') {
+                    active_fence = Some((ch, count));
+                }
+            }
+            Some((open_ch, open_len)) => {
+                if ch == open_ch && count >= open_len && rest.trim().is_empty() {
+                    active_fence = None;
+                }
+            }
+        }
+    }
+    active_fence.is_some()
+}
+
+fn line_ends_with_colon(line: &str) -> bool {
+    let stripped = line.trim_end().trim_end_matches(['*', '_']).trim_end();
+    stripped.ends_with('：') || stripped.ends_with(':')
+}
+
+/// Detect when the model intended to follow up a prose summary with an
+/// `ask_question` call (ending the message with a colon-terminated choice or
+/// confirmation lead-in like `请确认：` or `请在下方选择…：`), but emitted EOS
+/// without any `tool_calls`.
+pub(crate) fn looks_like_omitted_ask_question(text: &str) -> bool {
+    const CHOICE_CUES: &[&str] = &[
+        "请确认",
+        "确认一下",
+        "跟您确认",
+        "向您确认",
+        "请你确认",
+        "请您确认",
+        "请选择",
+        "请选",
+        "请在下方",
+        "下方选择",
+        "选一下",
+        "选哪",
+        "选择哪",
+        "请拍板",
+        "请决定",
+        "请指示",
+        "您的选择",
+        "你的选择",
+        "按哪套",
+        "按哪种",
+        "哪套方案",
+        "哪种方案",
+        "如下选项",
+        "以下选项",
+        "please choose",
+        "please select",
+        "please confirm",
+        "select below",
+        "choose below",
+        "select an option",
+        "choose an option",
+        "confirm below",
+        "your choice",
+    ];
+
+    let trimmed = text.trim();
+    if trimmed.is_empty() || ends_inside_unclosed_code_fence(trimmed) {
+        return false;
+    }
+
+    let mut non_empty_rev = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .rev();
+    let Some(last_line) = non_empty_rev.next() else {
+        return false;
+    };
+    let prev_line = non_empty_rev.next();
+
+    if last_line.starts_with("```") || last_line.starts_with("~~~") || last_line.starts_with('|') {
+        return false;
+    }
+    if !line_ends_with_colon(last_line) {
+        return false;
+    }
+    // Consecutive non-heading colon-ended lines indicate fill-in-the-blank
+    // templates or checklists (e.g. `审批人：\n审批单号：`), not a dangling prose
+    // lead-in. A Markdown heading like `### 下一步：\n\n请选择部署方案：` is a
+    // section header rather than a blank form field and must still be allowed.
+    if prev_line.is_some_and(|prev| !prev.starts_with('#') && line_ends_with_colon(prev)) {
+        return false;
+    }
+
+    let has_cue = |line: &str| {
+        let lower = line.to_ascii_lowercase();
+        CHOICE_CUES.iter().any(|cue| lower.contains(cue))
+    };
+    // Require the choice cue on the colon-ended line itself, or on an
+    // immediately preceding Markdown section heading (`### ...请拍板`).
+    has_cue(last_line) || prev_line.is_some_and(|prev| prev.starts_with('#') && has_cue(prev))
+}
+
+#[derive(Debug, Default)]
+struct TurnStopInspection {
+    saw_turn_boundary: bool,
+    prev_turn_ended: Option<bool>,
+    saw_auto_recover: bool,
+    question_blocked_stop: bool,
+    question_asked_without_subsequent_work: bool,
+    last_step_has_tool_calls: bool,
+    last_step_is_plain_planner_response: bool,
+    last_planner_content: Option<String>,
+    last_planner_truncated_content: bool,
+    last_planner_step_index: Option<i64>,
+    last_planner_created_at: Option<String>,
+}
+
+impl TurnStopInspection {
+    fn observe_line(&mut self, line: &str) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Ok(record) = serde_json::from_str::<Value>(trimmed) else {
+            return;
+        };
+        let record_type = record.get("type").and_then(Value::as_str).unwrap_or("");
+        match record_type {
+            "USER_INPUT" => {
+                self.reset_for_new_turn();
+            }
+            "SYSTEM_MESSAGE" => {
+                let content = record.get("content").and_then(Value::as_str).unwrap_or("");
+                if content.contains("[Message] timestamp=") {
+                    // Only treat `[Message] timestamp=` as starting a new wakeup
+                    // turn when the preceding turn had already ended (or at the
+                    // start of the slice); mid-turn background notifications
+                    // arriving right after GENERIC tool results must not reset
+                    // in-turn markers.
+                    if self.prev_turn_ended.unwrap_or(true) {
+                        self.reset_for_new_turn();
+                    }
+                } else if content.contains(AUTO_RECOVER_MARKER) {
+                    self.saw_auto_recover = true;
+                    self.prev_turn_ended = Some(false);
+                }
+            }
+            "PLANNER_RESPONSE" => {
+                let tool_calls = record.get("tool_calls").and_then(Value::as_array);
+                let has_tools = tool_calls.is_some_and(|arr| !arr.is_empty());
+                if has_tools {
+                    if let Some(arr) = tool_calls {
+                        let called_question = arr.iter().any(|tc| {
+                            matches!(
+                                tc.get("name").and_then(Value::as_str),
+                                Some("ask_question" | "AskUserQuestion")
+                            )
+                        });
+                        let called_work_tool = arr.iter().any(|tc| {
+                            !matches!(
+                                tc.get("name").and_then(Value::as_str),
+                                Some("ask_question" | "AskUserQuestion" | "update_steps") | None
+                            )
+                        });
+                        if called_question {
+                            self.question_asked_without_subsequent_work = true;
+                        } else if called_work_tool {
+                            self.question_asked_without_subsequent_work = false;
+                        }
+                    }
+                    self.last_step_has_tool_calls = true;
+                    self.last_step_is_plain_planner_response = false;
+                    self.last_planner_content = None;
+                    self.last_planner_truncated_content = false;
+                    self.last_planner_step_index = None;
+                    self.last_planner_created_at = None;
+                    self.prev_turn_ended = Some(false);
+                } else {
+                    self.last_step_has_tool_calls = false;
+                    self.last_step_is_plain_planner_response = true;
+                    self.last_planner_content = record
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    self.last_planner_truncated_content = record
+                        .get("truncated_fields")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("content")));
+                    self.last_planner_step_index = record.get("step_index").and_then(Value::as_i64);
+                    self.last_planner_created_at = record
+                        .get("created_at")
+                        .or_else(|| record.get("timestamp"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    self.prev_turn_ended = Some(true);
+                }
+            }
+            "GENERIC" => {
+                self.last_step_has_tool_calls = false;
+                self.last_step_is_plain_planner_response = false;
+                self.prev_turn_ended = Some(false);
+                let content = record.get("content").and_then(Value::as_str).unwrap_or("");
+                if content.contains("Nobody answered `ask_question`")
+                    || content.contains("so `ask_question` was denied")
+                    || content.contains("was stopped while waiting for `ask_question`")
+                {
+                    self.question_blocked_stop = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn reset_for_new_turn(&mut self) {
+        self.saw_turn_boundary = true;
+        self.prev_turn_ended = Some(false);
+        self.saw_auto_recover = false;
+        self.question_blocked_stop = false;
+        self.question_asked_without_subsequent_work = false;
+        self.last_step_has_tool_calls = false;
+        self.last_step_is_plain_planner_response = false;
+        self.last_planner_content = None;
+        self.last_planner_truncated_content = false;
+        self.last_planner_step_index = None;
+        self.last_planner_created_at = None;
+    }
+}
+
+fn resolve_full_planner_content_inner(
+    transcript_path: &Path,
+    step_index: Option<i64>,
+    created_at: Option<&str>,
+    allow_unindexed_last: bool,
+) -> Option<String> {
+    if step_index.is_none() && created_at.is_none() && !allow_unindexed_last {
+        return None;
+    }
+    let full_path = transcript_path.with_file_name("transcript_full.jsonl");
+    let mut file = fs::File::open(&full_path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let offset = len.saturating_sub(TRANSCRIPT_TAIL_SCAN_BYTES);
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    let slice = if offset > 0 {
+        match buf.iter().position(|b| *b == b'\n') {
+            Some(pos) => &buf[pos + 1..],
+            None => &[][..],
+        }
+    } else {
+        &buf[..]
+    };
+
+    let extract_match = |line: &str| -> Option<String> {
+        let record = serde_json::from_str::<Value>(line.trim()).ok()?;
+        if record.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
+            return None;
+        }
+        if let Some(target_idx) = step_index {
+            if record.get("step_index").and_then(Value::as_i64) != Some(target_idx) {
+                return None;
+            }
+        }
+        if let Some(target_ts) = created_at {
+            let rec_ts = record
+                .get("created_at")
+                .or_else(|| record.get("timestamp"))
+                .and_then(Value::as_str);
+            if rec_ts != Some(target_ts) {
+                return None;
+            }
+        }
+        record
+            .get("content")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+
+    let mut found = None;
+    if !slice.is_empty() {
+        let text = String::from_utf8_lossy(slice);
+        for line in text.lines() {
+            if let Some(c) = extract_match(line) {
+                found = Some(c);
+            }
+        }
+    }
+    if found.is_some() || offset == 0 {
+        return found;
+    }
+
+    // Fallback stream from byte 0 when a backlogged sliced Stop references a
+    // record older than the last 512 KB of `transcript_full.jsonl`. Do not
+    // break early when `created_at` is absent because `step_index` can repeat
+    // across resumed `agy` sessions — taking the latest match avoids returning
+    // a stale hours-old entry.
+    let full_file = fs::File::open(&full_path).ok()?;
+    for line in BufReader::new(full_file).lines().map_while(Result::ok) {
+        if let Some(c) = extract_match(&line) {
+            found = Some(c);
+            if step_index.is_some() && created_at.is_some() {
+                break;
+            }
+        }
+    }
+    found
+}
+
+fn resolve_full_planner_content(
+    transcript_path: &Path,
+    step_index: Option<i64>,
+    created_at: Option<&str>,
+) -> Option<String> {
+    resolve_full_planner_content_inner(transcript_path, step_index, created_at, true)
+}
+
+fn hydrate_truncated_summary_from_full(
+    transcript_path: &Path,
+    summary: &mut TranscriptSummary,
+    allow_unindexed_last: bool,
+) {
+    if !summary.last_assistant_truncated && !summary.post_auto_recover_truncated {
+        return;
+    }
+    if !transcript_path
+        .with_file_name("transcript_full.jsonl")
+        .is_file()
+    {
+        // Legacy or cleaned sessions without `transcript_full.jsonl` can never
+        // be hydrated; keep `unhydrated_truncation == false` so the compact
+        // summary still caches instead of re-reading multi-MB transcripts.
+        return;
+    }
+    let mut resolved_last: Option<String> = None;
+    if summary.last_assistant_truncated {
+        if let Some(full) = resolve_full_planner_content_inner(
+            transcript_path,
+            summary.last_assistant_step_index,
+            summary.last_assistant_created_at.as_deref(),
+            allow_unindexed_last,
+        ) {
+            let trimmed = full.trim();
+            if !trimmed.is_empty() {
+                summary.last_assistant_text = Some(truncate_chars(trimmed, MAX_PREVIEW_CHARS));
+                summary.full_last_assistant_text =
+                    Some(truncate_chars(trimmed, MAX_FULL_ANSWER_CHARS));
+                resolved_last = Some(trimmed.to_string());
+            }
+        } else {
+            summary.unhydrated_truncation = true;
+        }
+    }
+    if summary.post_auto_recover_truncated {
+        let post_full = if summary.post_auto_recover_step_index.is_some()
+            && summary.post_auto_recover_step_index == summary.last_assistant_step_index
+            && summary.post_auto_recover_created_at == summary.last_assistant_created_at
+        {
+            resolved_last
+        } else {
+            resolve_full_planner_content_inner(
+                transcript_path,
+                summary.post_auto_recover_step_index,
+                summary.post_auto_recover_created_at.as_deref(),
+                allow_unindexed_last,
+            )
+        };
+        if let Some(full) = post_full {
+            let trimmed = full.trim();
+            if !trimmed.is_empty() {
+                summary.post_auto_recover_full_text =
+                    Some(truncate_chars(trimmed, MAX_FULL_ANSWER_CHARS));
+            }
+        } else {
+            summary.unhydrated_truncation = true;
+        }
+    }
+}
+
+fn inspect_transcript_for_stop_recovery(transcript_path: &Path) -> Option<TurnStopInspection> {
+    let mut file = fs::File::open(transcript_path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let offset = len.saturating_sub(TRANSCRIPT_TAIL_SCAN_BYTES);
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    let slice = if offset > 0 {
+        match buf.iter().position(|b| *b == b'\n') {
+            Some(pos) => &buf[pos + 1..],
+            None => &[][..],
+        }
+    } else {
+        &buf[..]
+    };
+
+    let mut insp = TurnStopInspection::default();
+    if !slice.is_empty() {
+        let text = String::from_utf8_lossy(slice);
+        for line in text.lines() {
+            insp.observe_line(line);
+        }
+    }
+
+    // If a single turn exceeded 512 KB of tool outputs so the tail slice did
+    // not reach back to the turn boundary, stream from byte 0 so an earlier
+    // `[tinyATB auto-recover]` or denied `ask_question` in the same turn is
+    // never missed.
+    if offset > 0 && !insp.saw_turn_boundary {
+        let full_file = fs::File::open(transcript_path).ok()?;
+        let reader = BufReader::new(full_file);
+        insp = TurnStopInspection::default();
+        for line in reader.lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            insp.observe_line(&line);
+        }
+    }
+
+    if insp.last_step_is_plain_planner_response && insp.last_planner_truncated_content {
+        if let Some(full) = resolve_full_planner_content(
+            transcript_path,
+            insp.last_planner_step_index,
+            insp.last_planner_created_at.as_deref(),
+        ) {
+            insp.last_planner_content = Some(full);
+        }
+    }
+    Some(insp)
+}
+
+fn record_auto_recover_stamp(
+    conversation_id: &str,
+    fingerprint: &str,
+    transcript_bytes: Option<u64>,
+    now: u64,
+) -> bool {
+    let Ok(state_dir) = state_dir_path() else {
+        return false;
+    };
+    if fs::create_dir_all(&state_dir).is_err() {
+        return false;
+    }
+    let lock_path = state_dir.join("auto-recover.lock");
+    let Ok(lock_file) = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+    else {
+        return false;
+    };
+    if FileExt::lock_exclusive(&lock_file).is_err() {
+        return false;
+    }
+
+    let stamp_path = state_dir.join("auto-recover.json");
+    let mut map = fs::read_to_string(&stamp_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+
+    if map
+        .get(conversation_id)
+        .and_then(|entry| entry.get("fp"))
+        .and_then(Value::as_str)
+        == Some(fingerprint)
+    {
+        let _ = FileExt::unlock(&lock_file);
+        return false;
+    }
+
+    let cutoff = now.saturating_sub(AUTO_RECOVER_STAMP_TTL_MS);
+    map.retain(|_, entry| {
+        entry
+            .get("at")
+            .and_then(Value::as_u64)
+            .is_some_and(|at| at >= cutoff)
+    });
+    map.insert(
+        conversation_id.to_string(),
+        json!({
+            "fp": fingerprint,
+            "bytes": transcript_bytes,
+            "at": now
+        }),
+    );
+    while map.len() > AUTO_RECOVER_STAMP_MAX_ENTRIES {
+        let oldest_key = map
+            .iter()
+            .min_by_key(|(_, v)| v.get("at").and_then(Value::as_u64).unwrap_or(0))
+            .map(|(k, _)| k.clone());
+        if let Some(k) = oldest_key {
+            map.remove(&k);
+        } else {
+            break;
+        }
+    }
+
+    let tmp_path = state_dir.join(format!(".auto-recover.json.tmp.{}", std::process::id()));
+    let wrote = serde_json::to_vec(&Value::Object(map))
+        .ok()
+        .and_then(|bytes| fs::write(&tmp_path, bytes).ok())
+        .and_then(|()| fs::rename(&tmp_path, &stamp_path).ok())
+        .is_some();
+    if !wrote {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    let _ = FileExt::unlock(&lock_file);
+    wrote
+}
+
+fn lookup_auto_recover_bytes(conversation_id: &str) -> Option<u64> {
+    let state_dir = state_dir_path().ok()?;
+    let raw = fs::read_to_string(state_dir.join("auto-recover.json")).ok()?;
+    let val = serde_json::from_str::<Value>(&raw).ok()?;
+    val.get(conversation_id)
+        .and_then(|entry| entry.get("bytes"))
+        .and_then(Value::as_u64)
+}
+
+fn parse_post_offset_assistant_text(
+    transcript_path: &Path,
+    start_bytes: u64,
+    end_bytes: Option<u64>,
+    now: u64,
+) -> Option<String> {
+    let mut file = fs::File::open(transcript_path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let limit = end_bytes.unwrap_or(file_len).min(file_len);
+    if limit <= start_bytes {
+        return None;
+    }
+    file.seek(SeekFrom::Start(start_bytes)).ok()?;
+    let mut buf = Vec::new();
+    file.take(limit - start_bytes).read_to_end(&mut buf).ok()?;
+    let raw = String::from_utf8_lossy(&buf);
+    let mut slice_summary = parse_transcript_summary_str(&raw, now);
+    hydrate_truncated_summary_from_full(transcript_path, &mut slice_summary, false);
+    slice_summary.full_last_assistant_text
+}
+
+pub(crate) fn resolve_hook_transcript_path(
+    payload: &Value,
+    conversation_id: &str,
+) -> Option<PathBuf> {
+    payload
+        .get("transcriptPath")
+        .or_else(|| payload.get("transcript_path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            if conversation_id.is_empty()
+                || conversation_id.contains('/')
+                || conversation_id.contains('\\')
+                || conversation_id == "."
+                || conversation_id == ".."
+            {
+                return None;
+            }
+            let candidate = agy_brain_dir()
+                .ok()?
+                .join(conversation_id)
+                .join(".system_generated")
+                .join("logs")
+                .join("transcript.jsonl");
+            candidate.is_file().then_some(candidate)
+        })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CoachingMode {
+    InteractiveAway,
+    InteractiveBack,
+    ManualPrint,
+    HeadlessReply,
+}
+
+/// Return the most recent `[tinyATB ... mode]` coaching directive persisted in
+/// `transcript.jsonl`, so any subsequent transition between modes (`Away ->
+/// Print -> Back`, `Away -> Print -> HeadlessReply`, etc.) emits a one-time
+/// superseding notice and never leaves a stale directive active.
+pub(crate) fn last_transcript_coaching_mode(transcript_path: &Path) -> Option<CoachingMode> {
+    fn classify_mode_tag(line: &str) -> Option<CoachingMode> {
+        let Ok(record) = serde_json::from_str::<Value>(line.trim()) else {
+            return None;
+        };
+        if record.get("type").and_then(Value::as_str) != Some("SYSTEM_MESSAGE") {
+            return None;
+        };
+        let content = record.get("content").and_then(Value::as_str)?;
+        if content.contains("[tinyATB back mode]") {
+            Some(CoachingMode::InteractiveBack)
+        } else if content.contains("[tinyATB print mode]") {
+            Some(CoachingMode::ManualPrint)
+        } else if content.contains("[tinyATB headless reply mode]") {
+            Some(CoachingMode::HeadlessReply)
+        } else if content.contains("[tinyATB away mode]") {
+            Some(CoachingMode::InteractiveAway)
+        } else {
+            None
+        }
+    }
+
+    let mut file = fs::File::open(transcript_path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let offset = len.saturating_sub(TRANSCRIPT_TAIL_SCAN_BYTES);
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf).ok()?;
+    let slice = if offset > 0 {
+        match buf.iter().position(|b| *b == b'\n') {
+            Some(pos) => &buf[pos + 1..],
+            None => &[][..],
+        }
+    } else {
+        &buf[..]
+    };
+
+    let mut last_tag: Option<CoachingMode> = None;
+    if !slice.is_empty() {
+        let text = String::from_utf8_lossy(slice);
+        for line in text.lines() {
+            if let Some(mode) = classify_mode_tag(line) {
+                last_tag = Some(mode);
+            }
+        }
+    }
+    if last_tag.is_some() || offset == 0 {
+        return last_tag;
+    }
+
+    let full_file = fs::File::open(transcript_path).ok()?;
+    for line in BufReader::new(full_file).lines().map_while(Result::ok) {
+        if let Some(mode) = classify_mode_tag(&line) {
+            last_tag = Some(mode);
+        }
+    }
+    last_tag
+}
+
+fn should_auto_recover_omitted_question(
+    payload: &Value,
+    conversation_id: &str,
+    bridge_turn_id: Option<&str>,
+    transcript_path: Option<&Path>,
+    transcript_bytes: Option<u64>,
+    now: u64,
+) -> bool {
+    if bridge_turn_id.is_some()
+        || owning_agy_is_noninteractive()
+        || !crate::approvals::away_mode_active()
+    {
+        return false;
+    }
+    let term_reason = payload
+        .get("terminationReason")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if !matches!(
+        term_reason,
+        "NO_TOOL_CALL" | "EXECUTOR_TERMINATION_REASON_NO_TOOL_CALL"
+    ) {
+        return false;
+    }
+    if payload
+        .get("error")
+        .and_then(Value::as_str)
+        .is_some_and(|e| !e.trim().is_empty())
+    {
+        return false;
+    }
+    if payload
+        .get("continuationActive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return false;
+    }
+
+    let final_output = payload
+        .get("finalModelOutput")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let candidate_text: String = if let Some(path) = transcript_path.filter(|p| p.is_file()) {
+        let Some(insp) = inspect_transcript_for_stop_recovery(path) else {
+            return false;
+        };
+        if insp.saw_auto_recover
+            || insp.question_blocked_stop
+            || insp.question_asked_without_subsequent_work
+            || insp.last_step_has_tool_calls
+        {
+            return false;
+        }
+        if let Some(direct) = final_output {
+            direct.to_string()
+        } else if insp.last_step_is_plain_planner_response {
+            match insp.last_planner_content {
+                Some(text) if !text.trim().is_empty() => text,
+                _ => return false,
+            }
+        } else {
+            return false;
+        }
+    } else if let Some(direct) = final_output {
+        direct.to_string()
+    } else {
+        return false;
+    };
+
+    if !looks_like_omitted_ask_question(&candidate_text) {
+        return false;
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(format!("{transcript_bytes:?}:").as_bytes());
+    hasher.update(candidate_text.trim().as_bytes());
+    let fp: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    record_auto_recover_stamp(conversation_id, &fp, transcript_bytes, now)
+}
+
 pub(crate) fn write_hook_event_from_reader<R: Read>(reader: &mut R, now: u64) -> Result<Value> {
     let mut raw = String::new();
     reader
@@ -1255,24 +2322,34 @@ pub(crate) fn write_hook_event_from_reader<R: Read>(reader: &mut R, now: u64) ->
         }
     }
 
+    let bridge_turn_id = env::var(BRIDGE_TURN_ENV)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let resolved_transcript_path = resolve_hook_transcript_path(&payload, &conversation_id);
+
+    let transcript_bytes = resolved_transcript_path
+        .as_deref()
+        .and_then(|p| fs::metadata(p).ok())
+        .map(|m| m.len());
+
+    let auto_recover = event_name == "Stop"
+        && should_auto_recover_omitted_question(
+            &payload,
+            &conversation_id,
+            bridge_turn_id.as_deref(),
+            resolved_transcript_path.as_deref(),
+            transcript_bytes,
+            now,
+        );
+
     let spool_dir = events_spool_dir()?;
     fs::create_dir_all(&spool_dir)?;
     let event_uid = generate_session_uuid()?;
     let file_name = format!("{now:016}-{event_uid}.json");
     let final_path = spool_dir.join(&file_name);
     let tmp_path = spool_dir.join(format!(".{file_name}.tmp.{}", std::process::id()));
-
-    let bridge_turn_id = env::var(BRIDGE_TURN_ENV)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    let transcript_bytes = payload
-        .get("transcriptPath")
-        .or_else(|| payload.get("transcript_path"))
-        .and_then(Value::as_str)
-        .and_then(|p| fs::metadata(p).ok())
-        .map(|m| m.len());
 
     // Record the live owning `agy` process identity (when not a headless turn)
     // so `/threads` can report 🖥 Window vs 🫥 Background vs 💤 Idle accurately.
@@ -1288,6 +2365,23 @@ pub(crate) fn write_hook_event_from_reader<R: Read>(reader: &mut R, now: u64) ->
         (None, None, None)
     };
 
+    let recover_after_bytes = if event_name == "Stop"
+        && !auto_recover
+        && payload
+            .get("continuationActive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    {
+        lookup_auto_recover_bytes(&conversation_id)
+            .filter(|b| transcript_bytes.map_or(true, |cur| cur >= *b))
+    } else {
+        None
+    };
+
+    // Always spool the Stop envelope (even when auto-recovering!) so any
+    // preceding analysis report is sliced at `transcriptBytes` and delivered to
+    // Telegram before/alongside the recovered `ask_question` buttons, rather
+    // than being lost if the post-answer response is a short confirmation.
     let envelope = json!({
         "eventUid": event_uid,
         "receivedAt": now,
@@ -1295,6 +2389,7 @@ pub(crate) fn write_hook_event_from_reader<R: Read>(reader: &mut R, now: u64) ->
         "conversationId": conversation_id,
         "bridgeTurnId": bridge_turn_id,
         "transcriptBytes": transcript_bytes,
+        "recoverAfterBytes": recover_after_bytes,
         "messagingSocket": proc_path,
         "socketInode": proc_inode,
         "socketBootId": proc_boot,
@@ -1304,6 +2399,13 @@ pub(crate) fn write_hook_event_from_reader<R: Read>(reader: &mut R, now: u64) ->
     bytes.push(b'\n');
     fs::write(&tmp_path, bytes)?;
     fs::rename(&tmp_path, &final_path)?;
+
+    if auto_recover {
+        return Ok(json!({
+            "decision": "continue",
+            "reason": AUTO_RECOVER_REASON
+        }));
+    }
 
     // Antigravity parses hook stdout with strict protojson for
     // `SessionStartHookResult` / `StopHookResult`, so return `{}`.
@@ -1625,11 +2727,35 @@ fn ingest_spool_events(now: u64) -> Result<SpoolIngest> {
                         .filter(|e| !e.is_empty())
                         .map(|e| format!("⚠️ Stopped ({reason}): {e}"))
                         .or_else(|| (reason == "ERROR").then(|| "⚠️ Stopped (ERROR)".to_string()));
-                    let full_preview = match (summary.full_last_assistant_text, error_preview) {
+                    let recover_after = envelope
+                        .get("recoverAfterBytes")
+                        .and_then(Value::as_u64)
+                        .filter(|b| transcript_bytes.map_or(true, |cur| cur >= *b));
+                    let is_after_recover = summary.after_auto_recover || recover_after.is_some();
+                    let base_text = if summary.after_auto_recover {
+                        summary.post_auto_recover_full_text
+                    } else if let Some(start_b) = recover_after {
+                        transcript_path.as_deref().and_then(|p| {
+                            parse_post_offset_assistant_text(p, start_b, transcript_bytes, now)
+                        })
+                    } else {
+                        summary.full_last_assistant_text
+                    };
+                    let full_preview = match (base_text, error_preview) {
                         (Some(text), Some(err)) => Some(format!("{text}\n\n{err}")),
                         (Some(text), None) => Some(text),
                         (None, err) => err,
                     };
+                    let (last_turn_status, last_preview) =
+                        if is_after_recover && full_preview.is_none() {
+                            // Stop #1 already pushed the pre-recovery report; if the
+                            // continuation produced no new assistant prose or error,
+                            // avoid emitting a blank/duplicate completion bubble while
+                            // preserving the cached preview for `/threads`.
+                            (None, summary.last_assistant_text)
+                        } else {
+                            (Some("completed".to_string()), full_preview)
+                        };
                     BridgeThreadSnapshot {
                         thread_id: session_id.clone(),
                         name: summary
@@ -1642,8 +2768,8 @@ fn ingest_spool_events(now: u64) -> Result<SpoolIngest> {
                         updated_at: Some(received_at),
                         status_type: "idle".to_string(),
                         status_flags: Vec::new(),
-                        last_turn_status: Some("completed".to_string()),
-                        last_preview: full_preview,
+                        last_turn_status,
+                        last_preview,
                         pending_prompt: None,
                         event_uid,
                     }
@@ -3870,6 +4996,396 @@ mod tests {
             text2.contains("Second turn answer"),
             "second event must render second preview: {text2}"
         );
+
+        std::env::remove_var("TINYATB_STATE_DIR");
+        std::env::remove_var("TINYATB_AGY_APP_DATA_DIR");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn argv_noninteractive_prompt_flag_distinguishes_print_from_interactive_flags() {
+        assert!(!argv_has_noninteractive_prompt_flag(&["agy"]));
+        assert!(!argv_has_noninteractive_prompt_flag(&[
+            "agy",
+            "--hub",
+            "--hub-port=38343"
+        ]));
+        assert!(!argv_has_noninteractive_prompt_flag(&[
+            "agy",
+            "--prompt-interactive",
+            "hello"
+        ]));
+        assert!(!argv_has_noninteractive_prompt_flag(&["agy", "-i", "-p"]));
+        assert!(!argv_has_noninteractive_prompt_flag(&[
+            "agy", "--model", "-p"
+        ]));
+        assert!(!argv_has_noninteractive_prompt_flag(&["agy", "--", "-p"]));
+
+        assert!(argv_has_noninteractive_prompt_flag(&[
+            "agy",
+            "--no-server",
+            "--sandbox",
+            "-p",
+            "review this"
+        ]));
+        assert!(argv_has_noninteractive_prompt_flag(&[
+            "agy", "--print", "hi"
+        ]));
+        assert!(argv_has_noninteractive_prompt_flag(&["agy", "--prompt=hi"]));
+        assert!(argv_has_noninteractive_prompt_flag(&["agy", "-p=hi"]));
+    }
+
+    #[test]
+    fn looks_like_omitted_ask_question_matches_real_dangling_prompts_without_false_positives() {
+        // Real historical cases from mahjong-ai & cchess sessions:
+        assert!(looks_like_omitted_ask_question(
+            "`.166` 再过几分钟打完最后 8 局就会空闲下来，接下来 `.166` 的接力安排请确认："
+        ));
+        assert!(looks_like_omitted_ask_question(
+            "刚才漏弹了按钮选项——`.166` 已打到最后第 `100` 束牌山，想跟您确认 `.166` 今晚空出后的接力任务："
+        ));
+        assert!(looks_like_omitted_ask_question(
+            "现在 `.166` 已彻底空出，请选一下 `.166` 今晚的接力安排："
+        ));
+        assert!(looks_like_omitted_ask_question(
+            "### 3. `23:31` 后 `.200` 的三套夜间安排方案\n请在下方选择今晚 `23:31` 后的执行路线（无论选哪套，`.166` 保持不动）："
+        ));
+        assert!(looks_like_omitted_ask_question(
+            "### 3. `.200` 接下来 ~24h 窗口派活与 `.183` `V8c` 片数请拍板\n`.200` 现空闲（余盘 `853 GiB`），正好够再跑完一轮 10 轮单变量实验："
+        ));
+        assert!(looks_like_omitted_ask_question(
+            "**请确认下一步部署方案：**"
+        ));
+        assert!(looks_like_omitted_ask_question(
+            "Build finished cleanly. Please select an option below:"
+        ));
+
+        // Normal completions and non-choice prompts must NOT trigger:
+        assert!(!looks_like_omitted_ask_question(""));
+        assert!(!looks_like_omitted_ask_question(
+            "已全部部署完毕，明早统一向您汇报完整成绩单。晚安！"
+        ));
+        assert!(!looks_like_omitted_ask_question(
+            "请输入您的 SSH 登录密码："
+        ));
+        assert!(!looks_like_omitted_ask_question("请提供完整的报错日志："));
+        assert!(!looks_like_omitted_ask_question(
+            "请确认以下脚本：\n```python\nif ready:\n"
+        ));
+        assert!(!looks_like_omitted_ask_question(
+            "请确认以下脚本：\n```python\nif ready:\n    pass\n```"
+        ));
+        assert!(!looks_like_omitted_ask_question(
+            "| 节点 | 状态 |\n| :--- | :--- |"
+        ));
+        // Multi-line templates/forms must NOT trigger even if an earlier prose
+        // sentence mentions "请确认":
+        assert!(!looks_like_omitted_ask_question(
+            "发布前请确认变更范围。\n审批人：\n审批单号："
+        ));
+        assert!(!looks_like_omitted_ask_question(
+            "发布前请确认变更范围。\n审批单号："
+        ));
+        assert!(!looks_like_omitted_ask_question(
+            "- 请确认数据库备份：\n- 请确认灰度开关："
+        ));
+        // A colon-ended Markdown section heading (`### 下一步：`) followed by an
+        // explicit choice lead-in MUST still trigger recovery:
+        assert!(looks_like_omitted_ask_question(
+            "### 下一步：\n\n请选择部署方案："
+        ));
+
+        // macOS `KERN_PROCARGS2` NUL-delimited argv parsing preserves argument
+        // boundaries even when `-i`'s interactive prompt mentions `agy -p`:
+        let build_procargs2 = |exec_path: &str, argv: &[&str]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&(argv.len() as i32).to_ne_bytes());
+            buf.extend_from_slice(exec_path.as_bytes());
+            buf.extend_from_slice(&[0, 0, 0]); // NUL + alignment padding
+            for arg in argv {
+                buf.extend_from_slice(arg.as_bytes());
+                buf.push(0);
+            }
+            buf.extend_from_slice(b"HOME=/Users/charles\0");
+            buf
+        };
+
+        let interactive_buf = build_procargs2(
+            "/usr/local/bin/agy",
+            &["/usr/local/bin/agy", "-i", "请解释 agy -p 的行为"],
+        );
+        let interactive_words = parse_macos_kern_procargs2(&interactive_buf).unwrap();
+        let interactive_refs: Vec<&str> = interactive_words.iter().map(String::as_str).collect();
+        assert!(is_agy_executable_name(interactive_refs[0]));
+        assert!(
+            !argv_has_noninteractive_prompt_flag(&interactive_refs),
+            "interactive `-i '请解释 agy -p 的行为'` must not be misclassified as print mode"
+        );
+
+        let print_buf = build_procargs2(
+            "/usr/local/bin/agy",
+            &[
+                "/usr/local/bin/agy",
+                "--no-server",
+                "--model",
+                "claude-opus-5-5-high",
+                "-p",
+                "review this",
+            ],
+        );
+        let print_words = parse_macos_kern_procargs2(&print_buf).unwrap();
+        let print_refs: Vec<&str> = print_words.iter().map(String::as_str).collect();
+        assert!(argv_has_noninteractive_prompt_flag(&print_refs));
+    }
+
+    #[test]
+    fn stop_hook_auto_recovers_omitted_ask_question_once_per_turn_and_never_loops() {
+        let _guard = crate::state::test_env_lock();
+        let root =
+            std::env::temp_dir().join(format!("tinyatb-auto-recover-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let logs_dir = root
+            .join("app")
+            .join("brain")
+            .join("conv-recover")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&logs_dir).unwrap();
+        std::env::set_var("TINYATB_STATE_DIR", root.join("state"));
+        std::env::set_var("TINYATB_AGY_APP_DATA_DIR", root.join("app"));
+        std::env::remove_var(BRIDGE_TURN_ENV);
+        std::env::remove_var("TINYATB_TEST_NONINTERACTIVE_AGY");
+
+        let conn = crate::state::create_state_db(&crate::state::state_db_path().unwrap()).unwrap();
+        let transcript = logs_dir.join("transcript.jsonl");
+        let spool_dir = events_spool_dir().unwrap();
+
+        let count_spooled = || -> usize {
+            if !spool_dir.is_dir() {
+                return 0;
+            }
+            fs::read_dir(&spool_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json"))
+                .count()
+        };
+        let clear_spool = || {
+            if spool_dir.is_dir() {
+                for entry in fs::read_dir(&spool_dir).unwrap().flatten() {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        };
+
+        let dangling_turn = format!(
+            "{}\n{}\n",
+            json!({"type":"USER_INPUT","content":"<USER_REQUEST>规划今晚 200 任务</USER_REQUEST>"}),
+            json!({"step_index":10,"type":"PLANNER_RESPONSE","content":"### 夜间完整评测报告（关键指标 +3.77 pt90）\n请在下方选择今晚 23:31 后的执行路线："}),
+        );
+        fs::write(&transcript, &dangling_turn).unwrap();
+
+        // 1. Away mode OFF -> must NOT auto-recover; spools normally.
+        set_away_mode(&conn, false, 100).unwrap();
+        let stop_payload = json!({
+            "hookEventName": "Stop",
+            "conversationId": "conv-recover",
+            "transcriptPath": transcript.display().to_string(),
+            "terminationReason": "NO_TOOL_CALL",
+            "continuationActive": false
+        })
+        .to_string();
+        let out_off = write_hook_event_from_reader(&mut stop_payload.as_bytes(), 200).unwrap();
+        assert_eq!(out_off, json!({}));
+        assert_eq!(count_spooled(), 1);
+        clear_spool();
+
+        // 2. Away mode ON -> triggers strict protojson StopHookResult `decision=continue`
+        //    AND spools Stop #1 sliced at `transcriptBytes` so Telegram receives the
+        //    full pre-question report before the user answers!
+        set_away_mode(&conn, true, 300).unwrap();
+        let out_recover = write_hook_event_from_reader(&mut stop_payload.as_bytes(), 400).unwrap();
+        let obj = out_recover.as_object().expect("StopHookResult JSON object");
+        assert_eq!(obj.len(), 2, "must emit strict 2-field StopHookResult");
+        assert_eq!(out_recover["decision"], "continue");
+        assert!(out_recover["reason"]
+            .as_str()
+            .unwrap()
+            .contains(AUTO_RECOVER_MARKER));
+        assert_eq!(
+            count_spooled(),
+            1,
+            "Stop #1 must still be spooled so Telegram receives the preceding report"
+        );
+
+        // Simulate post-recovery completion: Stop #2 after user answers with a short
+        // reply ("收到，按方案 A 执行。") -> BOTH the pre-question report AND the final
+        // confirmation are delivered, with zero loss and zero duplication.
+        let post_answer_turn = format!(
+            "{dangling_turn}{}\n{}\n{}\n{}\n",
+            json!({"type":"SYSTEM_MESSAGE","content":format!("<SYSTEM_MESSAGE>{AUTO_RECOVER_REASON}</SYSTEM_MESSAGE>")}),
+            json!({"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ask_question"}]}),
+            json!({"type":"GENERIC","content":"Duration: 5s\nA1: 方案 A"}),
+            json!({"step_index":13,"type":"PLANNER_RESPONSE","content":"收到，按方案 A 执行。"}),
+        );
+        fs::write(&transcript, &post_answer_turn).unwrap();
+        let stop2_payload = json!({
+            "hookEventName": "Stop",
+            "conversationId": "conv-recover",
+            "transcriptPath": transcript.display().to_string(),
+            "terminationReason": "NO_TOOL_CALL",
+            "continuationActive": true
+        })
+        .to_string();
+        let out_stop2 = write_hook_event_from_reader(&mut stop2_payload.as_bytes(), 420).unwrap();
+        assert_eq!(out_stop2, json!({}));
+        let (snaps, _, _, consumed, _) = ingest_spool_events(430).unwrap();
+        assert_eq!(consumed, 2);
+        assert_eq!(snaps.len(), 2);
+        assert!(snaps[0]
+            .last_preview
+            .as_deref()
+            .unwrap()
+            .contains("夜间完整评测报告"));
+        assert_eq!(
+            snaps[1].last_preview.as_deref(),
+            Some("收到，按方案 A 执行。")
+        );
+        clear_spool();
+
+        // If a continuation stops WITHOUT emitting any new assistant text or error
+        // (even if `agy` did not write `[tinyATB auto-recover]` as a SYSTEM_MESSAGE!),
+        // `recoverAfterBytes` ensures Stop #2 still does not duplicate Stop #1's report.
+        let empty_cont_turn = format!(
+            "{dangling_turn}{}\n",
+            json!({"step_index":11,"type":"PLANNER_RESPONSE","content":""}),
+        );
+        fs::write(&transcript, &empty_cont_turn).unwrap();
+        let _ = write_hook_event_from_reader(&mut stop2_payload.as_bytes(), 440).unwrap();
+        let (snaps_empty, _, _, _, _) = ingest_spool_events(445).unwrap();
+        assert_eq!(snaps_empty.len(), 1);
+        assert_eq!(
+            snaps_empty[0].last_turn_status, None,
+            "empty continuation after auto-recover must not emit duplicate/blank thread_completed"
+        );
+        assert!(
+            snaps_empty[0].last_preview.is_some(),
+            "cached preview for /threads must still be preserved"
+        );
+        clear_spool();
+
+        // 3. Duplicate call at the exact same state -> stamp blocks repeat.
+        fs::write(&transcript, &dangling_turn).unwrap();
+        let out_dup = write_hook_event_from_reader(&mut stop_payload.as_bytes(), 450).unwrap();
+        assert_eq!(out_dup, json!({}));
+        clear_spool();
+
+        // 4. `continuationActive: true` -> never continues a second time.
+        let stop_cont = json!({
+            "hookEventName": "Stop",
+            "conversationId": "conv-recover",
+            "transcriptPath": transcript.display().to_string(),
+            "terminationReason": "NO_TOOL_CALL",
+            "continuationActive": true,
+            "finalModelOutput": "仍然漏调请确认："
+        })
+        .to_string();
+        let out_cont = write_hook_event_from_reader(&mut stop_cont.as_bytes(), 500).unwrap();
+        assert_eq!(out_cont, json!({}));
+        clear_spool();
+
+        // 5. Even if `continuationActive` were false, `[tinyATB auto-recover]` in the
+        //    same turn (even followed by >550 KB of multibyte Chinese tool output!)
+        //    blocks any second recovery in that turn.
+        let huge_chinese_chunk = "牌谱评测数据正常。".repeat(25_000); // > 675 KB UTF-8
+        let continued_same_turn = format!(
+            "{dangling_turn}{}\n{}\n{}\n{}\n",
+            json!({"type":"SYSTEM_MESSAGE","content":format!("<SYSTEM_MESSAGE>{AUTO_RECOVER_REASON}</SYSTEM_MESSAGE>")}),
+            json!({"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command"}]}),
+            json!({"type":"GENERIC","content":huge_chinese_chunk}),
+            json!({"step_index":14,"type":"PLANNER_RESPONSE","content":"还是漏调工具请确认："}),
+        );
+        fs::write(&transcript, &continued_same_turn).unwrap();
+        let out_after_huge =
+            write_hook_event_from_reader(&mut stop_payload.as_bytes(), 600).unwrap();
+        assert_eq!(
+            out_after_huge,
+            json!({}),
+            "streaming fallback past >512KB must find earlier auto-recover marker in same turn"
+        );
+        clear_spool();
+
+        // 6. New async wakeup turn (`[Message] timestamp=...`) AFTER a completed turn
+        //    resets turn state and allows auto-recovery again, including disambiguating
+        //    duplicate `step_index` values in `transcript_full.jsonl` via `created_at`!
+        let full_transcript = logs_dir.join("transcript_full.jsonl");
+        let wakeup_turn = format!(
+            "{continued_same_turn}{}\n{}\n",
+            json!({"type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2027-01-01T15:32:00Z sender=conv-recover/task-9 priority=MESSAGE_PRIORITY_HIGH content=Timer fired\n</SYSTEM_MESSAGE>"}),
+            json!({"step_index":20,"created_at":"2027-01-01T15:32:10Z","type":"PLANNER_RESPONSE","truncated_fields":["content"],"content":"truncated head..."}),
+        );
+        fs::write(&transcript, &wakeup_turn).unwrap();
+        let full_wakeup_report = format!(
+            "### 训练完整复盘\n{}\n请在下方选择下一步部署方案：",
+            "关键指标详细对比与消融结论。".repeat(220)
+        );
+        // Put an older duplicate `step_index: 20` with a different `created_at`
+        // AND >600 KB of filler so `resolve_full_planner_content_inner` exercises
+        // `created_at` disambiguation cleanly:
+        fs::write(
+            &full_transcript,
+            format!(
+                "{}\n{}\n{}\n",
+                json!({"step_index":20,"created_at":"2026-12-30T01:00:00Z","type":"PLANNER_RESPONSE","content":"几小时前同 step_index 的旧消息。"}),
+                json!({"step_index":20,"created_at":"2027-01-01T15:32:10Z","type":"PLANNER_RESPONSE","content":full_wakeup_report}),
+                json!({"type":"GENERIC","content":"填充数据。".repeat(45_000)})
+            ),
+        )
+        .unwrap();
+        let out_wakeup_recover =
+            write_hook_event_from_reader(&mut stop_payload.as_bytes(), 700).unwrap();
+        assert_eq!(out_wakeup_recover["decision"], "continue");
+        let (wakeup_snaps, _, _, wakeup_consumed, _) = ingest_spool_events(710).unwrap();
+        assert_eq!(wakeup_consumed, 1);
+        assert_eq!(
+            wakeup_snaps[0].last_preview.as_deref(),
+            Some(full_wakeup_report.as_str()),
+            "Stop #1 delivery must disambiguate duplicate step_index via created_at"
+        );
+        clear_spool();
+
+        // 7. Interactive native `ask_question` already invoked in the turn (even when a
+        //    mid-turn `[Message] timestamp=` background notification arrives right after
+        //    a GENERIC tool result!) must NOT re-trigger auto-recover unless real work ran.
+        let interactive_q_turn = format!(
+            "{wakeup_turn}{}\n{}\n{}\n{}\n{}\n",
+            json!({"type":"USER_INPUT","content":"<USER_REQUEST>继续</USER_REQUEST>"}),
+            json!({"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ask_question"}]}),
+            json!({"type":"GENERIC","content":"User dismissed prompt"}),
+            json!({"type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=2027-01-01T15:35:00Z sender=conv-recover/task-bg content=Mid-turn bg output\n</SYSTEM_MESSAGE>"}),
+            json!({"step_index":25,"type":"PLANNER_RESPONSE","content":"由于暂未选择，回来后请确认下一步方案："}),
+        );
+        fs::write(&transcript, &interactive_q_turn).unwrap();
+        let out_already_asked =
+            write_hook_event_from_reader(&mut stop_payload.as_bytes(), 800).unwrap();
+        assert_eq!(
+            out_already_asked,
+            json!({}),
+            "must not re-ask ask_question in the same turn without subsequent work"
+        );
+
+        // Once real work (`run_command`) runs after an earlier `ask_question`, a
+        // brand-new omitted follow-up question in the same turn CAN be recovered:
+        let follow_up_work_turn = format!(
+            "{interactive_q_turn}{}\n{}\n{}\n",
+            json!({"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command"}]}),
+            json!({"type":"GENERIC","content":"Command exited with code 0."}),
+            json!({"step_index":28,"type":"PLANNER_RESPONSE","content":"新检查出了分支冲突，请选择合并策略："}),
+        );
+        fs::write(&transcript, &follow_up_work_turn).unwrap();
+        let out_after_work =
+            write_hook_event_from_reader(&mut stop_payload.as_bytes(), 850).unwrap();
+        assert_eq!(out_after_work["decision"], "continue");
 
         std::env::remove_var("TINYATB_STATE_DIR");
         std::env::remove_var("TINYATB_AGY_APP_DATA_DIR");
