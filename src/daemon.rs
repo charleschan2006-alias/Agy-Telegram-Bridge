@@ -1058,6 +1058,25 @@ fn rotate_daemon_logs() {
     }
 }
 
+fn resolved_fd_path(fd: i32) -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = vec![0u8; libc::PATH_MAX as usize];
+        let rc = unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) };
+        if rc == -1 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        Ok(PathBuf::from(
+            String::from_utf8_lossy(&buf[..nul]).into_owned(),
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(std::fs::read_link(format!("/proc/self/fd/{fd}"))?)
+    }
+}
+
 /// Rotate `fd`'s file — only if it is one of `own` (Sol v0.2.24 r2): the
 /// logs the service unit points at (`daemon_service_spec`). A daemon run by
 /// hand into some shared file (`>> app.log`) never truncates it.
@@ -1070,7 +1089,7 @@ fn rotate_log_fd(fd: i32, own: &[PathBuf], max_bytes: u64, keep_bytes: u64) -> R
     if !meta.is_file() || meta.len() <= max_bytes {
         return Ok(false);
     }
-    let path = std::fs::read_link(format!("/proc/self/fd/{fd}"))?;
+    let path = resolved_fd_path(fd)?;
     // Compared canonically by DIRECTORY only: the descriptor's path is
     // resolved and our state directory may be a symlink, but the log file
     // itself must be a real file with our name (Sol v0.2.24 r3) — a

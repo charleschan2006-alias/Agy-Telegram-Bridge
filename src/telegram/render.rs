@@ -71,7 +71,7 @@ const TELEGRAM_UNVERIFIED_APPROVAL_HINT: &str =
 /// it; a gate's push has no such row behind it, and used to arrive with no
 /// hint at all that the terminal it names cannot show anything.
 const TELEGRAM_WINDOWLESS_STATUS_LINE: &str = "🫥 后台会话（无终端窗口）· 只能在手机作答";
-const TELEGRAM_MESSAGE_CHAR_LIMIT: usize = 4096;
+pub(super) const TELEGRAM_MESSAGE_CHAR_LIMIT: usize = 4096;
 /// Shared budget for a /threads snapshot body (question + preview together),
 /// leaving room for the title, name, project and reply-hint lines inside one
 /// Telegram message.
@@ -259,7 +259,7 @@ fn telegram_event_display_name(event: &Value) -> String {
 /// while the preview is what Claude actually last said. Showing only the
 /// question — which is what a plain priority chain does — renders a
 /// contentless one-liner and hides the answer sitting right next to it.
-fn telegram_event_detail(event: &Value) -> Option<String> {
+fn telegram_event_detail(event_type: &str, event: &Value) -> Option<String> {
     let question = event
         .pointer("/thread/pendingPrompt/question")
         .and_then(Value::as_str)
@@ -282,7 +282,11 @@ fn telegram_event_detail(event: &Value) -> Option<String> {
         (Some(value), None) | (None, Some(value)) => value.to_string(),
         (None, None) => return None,
     };
-    Some(sanitize_telegram_detail(&detail))
+    if event_type == "question_request" || event_type == "approval_request" {
+        Some(detail)
+    } else {
+        Some(sanitize_telegram_detail(&detail))
+    }
 }
 
 fn telegram_event_is_approval(event: &Value) -> bool {
@@ -321,7 +325,7 @@ fn redundant_pair<'a>(left: &'a str, right: &'a str) -> Option<&'a str> {
     (!stem.is_empty() && longer.starts_with(stem)).then_some(longer)
 }
 
-fn split_telegram_text(text: &str, max_chars: usize) -> Vec<String> {
+pub(super) fn split_telegram_text(text: &str, max_chars: usize) -> Vec<String> {
     assert!(
         max_chars > 0,
         "Telegram message chunk size must be non-zero"
@@ -456,7 +460,7 @@ fn poll_payload(chat_id: &str, poll: &Value) -> Option<Value> {
     }))
 }
 
-fn clip_chars(text: &str, max: usize) -> String {
+pub(super) fn clip_chars(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
     }
@@ -491,7 +495,7 @@ pub(crate) fn prepare_telegram_delivery(
     if let Some(project) = event.pointer("/thread/project").and_then(Value::as_str) {
         lines.push(format!("📁 {project}"));
     }
-    if let Some(detail) = telegram_event_detail(event) {
+    if let Some(detail) = telegram_event_detail(event_type, event) {
         lines.push(String::new());
         lines.push(detail);
     }
@@ -521,12 +525,11 @@ pub(crate) fn prepare_telegram_delivery(
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        // Layout follows label length, not button count: two or three short
-        // labels read well side by side (two especially), while a long label
-        // gets squeezed until the row stops looking tappable. So pack
-        // greedily within a width budget, at most three per row.
-        // Checkboxes read as a list: one per row, the submit button last.
-        let one_per_row = event.get("checkboxes").and_then(Value::as_bool) == Some(true);
+        // Every question keyboard puts one full-width button per row (the
+        // widest button Telegram allows on mobile), while approval requests
+        // still pack `[允许, 本会话都允许, 拒绝]` side by side within the width budget.
+        let one_per_row = event_type == "question_request"
+            || event.get("checkboxes").and_then(Value::as_bool) == Some(true);
         let mut laid_out: Vec<(String, String)> = Vec::new();
         for button in &buttons {
             let (Some(text), Some(callback_id)) = (
@@ -1583,7 +1586,8 @@ mod tests {
             assert_eq!(row.as_array().expect("row").len(), 1, "{keyboard:?}");
         }
 
-        // Two short options belong side by side.
+        // Even short question options get one full-width row each on mobile;
+        // greedy width packing (`one_per_row = false`) stays for approvals.
         let short = json!({
             "type": "question_request",
             "threadId": "t",
@@ -1602,10 +1606,24 @@ mod tests {
             .clone();
         assert_eq!(
             keyboard.len(),
-            1,
-            "two short options share a row: {keyboard:?}"
+            2,
+            "every question option gets a full-width row: {keyboard:?}"
         );
-        assert_eq!(keyboard[0].as_array().expect("row").len(), 2);
+        for row in &keyboard {
+            assert_eq!(row.as_array().expect("row").len(), 1, "{keyboard:?}");
+        }
+        assert_eq!(
+            layout_button_rows(
+                &[
+                    ("是".to_string(), "s1".to_string()),
+                    ("否".to_string(), "s2".to_string())
+                ],
+                false
+            )
+            .len(),
+            1,
+            "non-one-per-row layout still packs short buttons side by side"
+        );
 
         let approval = json!({
             "type": "approval_request",
@@ -2049,6 +2067,43 @@ mod tests {
             .expect("telegram text");
         assert!(text.contains("README.md L1-L24"));
         assert!(!text.contains("[F:/home/user/project/README.md"));
+
+        // Question options and approval commands must preserve bracketed paths
+        // verbatim so `[/opt/a/config.toml]` vs `[/opt/b/config.toml]` stay distinct.
+        let q_event = json!({
+            "type": "question_request",
+            "threadId": "thr_q",
+            "questionId": "q_path",
+            "lastPreview": "选哪个配置？\n\n🔴A. 使用 [/opt/a/config.toml]\n\n🟠B. 使用 [/opt/b/config.toml]",
+            "buttons": [
+                {"text": "🔴A 使用 [/opt/a/config.toml]", "callbackId": "c1", "action": "answer_question", "answer": "使用 [/opt/a/config.toml]"},
+                {"text": "🟠B 使用 [/opt/b/config.toml]", "callbackId": "c2", "action": "answer_question", "answer": "使用 [/opt/b/config.toml]"}
+            ]
+        });
+        let q_text = prepare_telegram_delivery("999", &q_event)
+            .expect("prepared")
+            .payloads[0]["text"]
+            .as_str()
+            .expect("q text")
+            .to_string();
+        assert!(q_text.contains("[/opt/a/config.toml]"), "{q_text}");
+        assert!(q_text.contains("[/opt/b/config.toml]"), "{q_text}");
+
+        let ap_event = json!({
+            "type": "approval_request",
+            "threadId": "thr_ap",
+            "approvalId": "ap_path",
+            "lastPreview": "Bash: diff [/opt/a/config.toml] [/opt/b/config.toml]",
+            "buttons": [{"text": "✅ 允许", "callbackId": "d1", "action": "approve"}]
+        });
+        let ap_text = prepare_telegram_delivery("999", &ap_event)
+            .expect("prepared")
+            .payloads[0]["text"]
+            .as_str()
+            .expect("ap text")
+            .to_string();
+        assert!(ap_text.contains("[/opt/a/config.toml]"), "{ap_text}");
+        assert!(ap_text.contains("[/opt/b/config.toml]"), "{ap_text}");
     }
 
     #[test]

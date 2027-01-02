@@ -1090,11 +1090,17 @@ fn build_question_outbound_event(
     } else {
         Vec::new()
     };
-    let body = if use_poll || use_checkboxes || use_single_buttons {
-        display_question.to_string()
-    } else {
-        question_body(display_question, options, multi_select)
-    };
+    let colored_buttons = if use_single_buttons { buttons.len() } else { 0 };
+    let all_options_on_widget = use_poll
+        || use_checkboxes
+        || (use_single_buttons && !buttons.is_empty() && buttons.len() >= options.len());
+    let body = question_body_with_widget(
+        display_question,
+        options,
+        multi_select,
+        colored_buttons,
+        all_options_on_widget,
+    );
     let mut event = json!({
         "type": "question_request",
         "threadId": thread_id,
@@ -1649,13 +1655,14 @@ pub(crate) fn question_answer_buttons(
     Ok(buttons)
 }
 
+const OPTION_MARKERS: [&str; 8] = ["🔴", "🟠", "🟡", "🟢", "🔵", "🟣", "🟤", "⚫"];
+
+fn option_marker(index: usize) -> &'static str {
+    OPTION_MARKERS[index % OPTION_MARKERS.len()]
+}
+
 pub(crate) fn option_button_text(index: usize, label: &str, chosen: bool) -> String {
-    const MARKERS: [&str; 8] = ["🔴", "🟠", "🟡", "🟢", "🔵", "🟣", "🟤", "⚫"];
-    let marker = if chosen {
-        "✅"
-    } else {
-        MARKERS[index % MARKERS.len()]
-    };
+    let marker = if chosen { "✅" } else { option_marker(index) };
     let letter = if index < 26 {
         ((b'A' + index as u8) as char).to_string()
     } else {
@@ -1800,24 +1807,39 @@ pub(crate) fn batch_submit_event(
     }))
 }
 
-pub(crate) fn question_body(question: &str, options: &[String], multi_select: bool) -> String {
+pub(crate) fn question_body_with_widget(
+    question: &str,
+    options: &[String],
+    multi_select: bool,
+    colored_buttons: usize,
+    all_options_on_widget: bool,
+) -> String {
     if options.is_empty() {
         return question.to_string();
     }
     let use_numbers = options.len() > MAX_INLINE_OPTION_BUTTONS;
+    let sep = if options.len() <= 10 { "\n\n" } else { "\n" };
     let listed = options
         .iter()
         .enumerate()
         .map(|(index, label)| {
             if use_numbers {
                 format!("{}. {label}", index + 1)
+            } else if !multi_select && index < colored_buttons {
+                format!(
+                    "{}{}. {label}",
+                    option_marker(index),
+                    (b'A' + index as u8) as char
+                )
             } else {
                 format!("{}. {label}", (b'A' + index as u8) as char)
             }
         })
         .collect::<Vec<_>>()
-        .join("\n");
-    if multi_select {
+        .join(sep);
+    if all_options_on_widget {
+        format!("{question}\n\n{listed}")
+    } else if multi_select {
         let example = if use_numbers { "1,3" } else { "A,C" };
         format!("{question}\n\n{listed}\n\n（多选）回复本消息，逗号分隔，例如 {example}")
     } else {
@@ -2559,8 +2581,71 @@ mod tests {
             1000,
         )
         .unwrap();
-        // 12 checkboxes + 1 submit button = 13 buttons
+        // 12 checkboxes + 1 submit button = 13 buttons, and full options stay in body
         assert_eq!(ev12["buttons"].as_array().unwrap().len(), 13);
+        let body12 = ev12["lastPreview"].as_str().unwrap();
+        assert!(body12.contains("A. Opt-1"), "{body12}");
+        assert!(body12.contains("L. Opt-12"), "{body12}");
+
+        // Long single-select and poll options are always listed untruncated in the bubble body.
+        let long_a = format!("(Recommended) {}", "搜索防守补丁与蒸馏验证".repeat(35));
+        let long_b = format!(
+            "现在先用验证最稳的模型开跑排位 {}",
+            "后台并行开发".repeat(35)
+        );
+        let ev_long = build_question_outbound_event(
+            &conn,
+            "chat1",
+            "conv1",
+            "q_long",
+            "今天按哪个节奏推进？",
+            &[long_a.clone(), long_b.clone()],
+            false,
+            None,
+            SessionWindow::Background,
+            1000,
+        )
+        .unwrap();
+        let body_long = ev_long["lastPreview"].as_str().unwrap();
+        assert!(
+            body_long.contains(&format!("🔴A. {long_a}")),
+            "full >300-char option A must appear untruncated in body: {body_long}"
+        );
+        assert!(
+            body_long.contains(&format!("🟠B. {long_b}")),
+            "full >300-char option B must appear untruncated in body: {body_long}"
+        );
+        assert!(
+            !body_long.contains("回复本消息编号"),
+            "widget-backed single-select body omits redundant text-only footer: {body_long}"
+        );
+
+        let ev_poll = build_question_outbound_event(
+            &conn,
+            "chat1",
+            "conv1",
+            "q_poll",
+            "多选测试？",
+            &[long_a.clone(), long_b.clone()],
+            true,
+            None,
+            SessionWindow::Background,
+            1000,
+        )
+        .unwrap();
+        let body_poll = ev_poll["lastPreview"].as_str().unwrap();
+        assert!(
+            body_poll.contains(&format!("A. {long_a}")),
+            "poll body must preserve >100-char option A in full: {body_poll}"
+        );
+        assert!(
+            body_poll.contains(&format!("B. {long_b}")),
+            "poll body must preserve >100-char option B in full: {body_poll}"
+        );
+        assert!(
+            !body_poll.contains("逗号分隔"),
+            "poll body relies on TELEGRAM_POLL_HINT without duplicating reply footer: {body_poll}"
+        );
 
         let twenty_eight: Vec<String> = (1..=28).map(|i| format!("Candidate-{i}")).collect();
         let ev28 = build_question_outbound_event(

@@ -113,14 +113,14 @@ directly with Antigravity's documented local surfaces:
 
 ## Install
 
-**Prebuilt binary (Linux x86_64 — no Rust toolchain needed):**
+**Prebuilt binary (Linux x86_64 / ARM64 & macOS Apple Silicon — no Rust toolchain needed):**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/charleschan2006-alias/Agy-Telegram-Bridge/main/scripts/install.sh | bash
 ```
 
-Installs a static musl binary to `~/.local/bin/tinyatb` with `sha256`
-verification.
+Installs the prebuilt binary (static musl on Linux `x86_64`/`aarch64`, native
+Mach-O on macOS `arm64`) to `~/.local/bin/tinyatb` with `sha256` verification.
 
 **From source (Linux / macOS, Rust ≥ 1.81):**
 

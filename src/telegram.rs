@@ -1692,7 +1692,15 @@ fn reoffer_prompt_event(
                     now,
                 )?
             };
-            let body = crate::approvals::question_body(question, options, *multi_select);
+            let colored_buttons = buttons.len();
+            let all_options_on_widget = !buttons.is_empty() && buttons.len() >= options.len();
+            let body = crate::approvals::question_body_with_widget(
+                question,
+                options,
+                *multi_select,
+                colored_buttons,
+                all_options_on_widget,
+            );
             Ok(json!({
                 "type": "question_request",
                 "threadId": snapshot.thread_id,
@@ -3650,11 +3658,39 @@ fn settled_question_label(question: &crate::state::SettledQuestion) -> String {
     match question.answer.as_deref() {
         Some(crate::state::QUESTION_ANSWERED_ELSEWHERE) => "🖥️ 已在电脑上作答".to_string(),
         Some(answer) if !answer.starts_with('\u{0}') => {
-            let mut shown: String = answer.chars().take(40).collect();
-            if answer.chars().count() > 40 {
+            let display_answer = if !question.multi_select && !question.options.is_empty() {
+                crate::approvals::resolve_answer(answer, &question.options)
+            } else {
+                answer.to_string()
+            };
+            let letter_prefix = (!question.multi_select
+                && display_answer.chars().count() > 16
+                && question
+                    .options
+                    .iter()
+                    .filter(|o| o.as_str() == display_answer)
+                    .count()
+                    == 1)
+                .then(|| {
+                    question
+                        .options
+                        .iter()
+                        .position(|o| o.as_str() == display_answer)
+                        .map(|idx| {
+                            if idx < 26 {
+                                format!("{}. ", (b'A' + idx as u8) as char)
+                            } else {
+                                format!("{}. ", idx + 1)
+                            }
+                        })
+                })
+                .flatten()
+                .unwrap_or_default();
+            let mut shown: String = display_answer.chars().take(40).collect();
+            if display_answer.chars().count() > 40 {
                 shown.push('…');
             }
-            format!("✅ 已作答：{shown}")
+            format!("✅ 已作答：{letter_prefix}{shown}")
         }
         _ if question.expired => "⌛ 手机答复窗口已关闭".to_string(),
         _ => "✅ 已结束".to_string(),
@@ -4023,7 +4059,7 @@ fn chosen_option_keyboard(
             )
         })
         .collect();
-    let rows = self::render::layout_button_rows(&buttons, false);
+    let rows = self::render::layout_button_rows(&buttons, true);
     Ok(Some(json!({ "inline_keyboard": rows })))
 }
 
@@ -6173,5 +6209,108 @@ mod tests {
             .map(|(_, p)| p["message_id"].as_i64().unwrap())
             .collect();
         assert_eq!(back_ids, vec![60, 50, 51, 82, 81]);
+    }
+
+    #[test]
+    fn settled_question_label_prefixes_option_letter_for_long_unique_answers() {
+        let long_a = "先在 .166 机器上启动现役 v2a_s44k 模型跑排位，暂不打搜索补丁".to_string();
+        let long_b =
+            "先在 .166 机器上启动现役 v2a_s44k 模型跑排位，同时后台打搜索补丁并蒸馏".to_string();
+        let settled_long = crate::state::SettledQuestion {
+            question_id: "ql".into(),
+            answer: Some(long_b.clone()),
+            options: vec![long_a.clone(), long_b.clone()],
+            multi_select: false,
+            pc_won: false,
+            expired: false,
+            poll_message_id: None,
+            keyboards: vec![],
+        };
+        let label = settled_question_label(&settled_long);
+        assert!(
+            label.starts_with("✅ 已作答：B. 先在 .166 机器上启动现役"),
+            "long settled answer must lead with its option letter: {label}"
+        );
+        assert!(label.ends_with('…'), "{label}");
+
+        // Answering a held single-select question via letter reply `"B"` must
+        // resolve `"B"` against `options` and show the same `B. <prefix>…` pill.
+        let settled_letter = crate::state::SettledQuestion {
+            answer: Some("B".into()),
+            ..settled_long.clone()
+        };
+        assert_eq!(settled_question_label(&settled_letter), label);
+
+        // Multi-select joined answers (`"foo, bar"`) must NEVER be mislabeled
+        // as a single option `C.` even if Option C literally equals `"foo, bar"`.
+        let combined = "选项甲内容较长超过八个字, 选项乙内容较长超过八个字".to_string();
+        let settled_multi = crate::state::SettledQuestion {
+            question_id: "qm".into(),
+            answer: Some(combined.clone()),
+            options: vec![
+                "选项甲内容较长超过八个字".into(),
+                "选项乙内容较长超过八个字".into(),
+                combined.clone(),
+            ],
+            multi_select: true,
+            pc_won: false,
+            expired: false,
+            poll_message_id: None,
+            keyboards: vec![],
+        };
+        assert_eq!(
+            settled_question_label(&settled_multi),
+            format!("✅ 已作答：{combined}")
+        );
+
+        let settled_short = crate::state::SettledQuestion {
+            question_id: "qs".into(),
+            answer: Some("乙".into()),
+            options: vec!["甲".into(), "乙".into()],
+            multi_select: false,
+            pc_won: false,
+            expired: false,
+            poll_message_id: None,
+            keyboards: vec![],
+        };
+        assert_eq!(settled_question_label(&settled_short), "✅ 已作答：乙");
+
+        // Over-4096-char plain text notices (e.g. receipts echoing several huge
+        // options) must split across Telegram messages rather than fail with 400.
+        let _probe = self::api::outbound_probe::arm_acting(|| {});
+        let tg = TelegramConfig {
+            bot_token: "123:tok".into(),
+            chat_id: "456".into(),
+            allowed_user_id: None,
+        };
+        let huge_receipt = format!("已作答：{}", "长选项".repeat(2_000));
+        telegram_send_text(&tg, &huge_receipt, Duration::from_secs(1)).unwrap();
+        let calls = self::api::outbound_probe::sent();
+        assert_eq!(calls.len(), 2, "6000+ char text must split into 2 chunks");
+        for (method, payload) in &calls {
+            assert_eq!(method, "sendMessage");
+            assert!(payload["text"].as_str().unwrap().chars().count() <= 4096);
+        }
+
+        // Over-200-char callback query toasts must clip cleanly to Telegram's
+        // 200-char `answerCallbackQuery` ceiling while preserving both leading
+        // option prefix and trailing batch/retry instructions.
+        self::api::telegram_answer_callback_query(
+            &tg,
+            "cb-long",
+            &format!("已暂存：{}（已答 1/2 题）", "超长按钮选项".repeat(60)),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let all_calls = self::api::outbound_probe::sent();
+        let (cb_method, cb_payload) = all_calls.last().expect("callback query call");
+        assert_eq!(cb_method, "answerCallbackQuery");
+        let toast_sent = cb_payload["text"].as_str().unwrap();
+        assert_eq!(toast_sent.chars().count(), 200);
+        assert!(
+            toast_sent.starts_with("已暂存：超长按钮选项"),
+            "{toast_sent}"
+        );
+        assert!(toast_sent.ends_with("（已答 1/2 题）"), "{toast_sent}");
     }
 }

@@ -174,15 +174,21 @@ pub(crate) fn telegram_send_text(
     text: &str,
     timeout: Duration,
 ) -> Result<Value> {
-    telegram_send_message(
-        telegram,
-        &json!({
-            "chat_id": telegram.chat_id,
-            "text": text,
-            "disable_web_page_preview": true
-        }),
-        timeout,
-    )
+    let chunks =
+        super::render::split_telegram_text(text, super::render::TELEGRAM_MESSAGE_CHAR_LIMIT);
+    let mut last = Value::Null;
+    for chunk in chunks {
+        last = telegram_send_message(
+            telegram,
+            &json!({
+                "chat_id": telegram.chat_id,
+                "text": chunk,
+                "disable_web_page_preview": true
+            }),
+            timeout,
+        )?;
+    }
+    Ok(last)
 }
 
 pub(crate) fn telegram_send_text_message_id(
@@ -254,6 +260,23 @@ pub(crate) fn telegram_set_my_commands(
     )
 }
 
+/// Telegram caps `answerCallbackQuery.text` at 200 characters; middle-clipping
+/// keeps both the leading action/option prefix and any trailing batch status or
+/// retry instruction (e.g. `（已答 1/2 题）` / `再点一次可触发提交`).
+pub(super) const TELEGRAM_CALLBACK_TOAST_CHAR_LIMIT: usize = 200;
+
+fn clip_callback_toast(text: &str) -> String {
+    let total = text.chars().count();
+    if total <= TELEGRAM_CALLBACK_TOAST_CHAR_LIMIT {
+        return text.to_string();
+    }
+    const HEAD: usize = 110;
+    const TAIL: usize = TELEGRAM_CALLBACK_TOAST_CHAR_LIMIT - HEAD - 1;
+    let head: String = text.chars().take(HEAD).collect();
+    let tail: String = text.chars().skip(total - TAIL).collect();
+    format!("{head}…{tail}")
+}
+
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn telegram_answer_callback_query(
     telegram: &TelegramConfig,
@@ -261,12 +284,13 @@ pub(crate) fn telegram_answer_callback_query(
     text: &str,
     timeout: Duration,
 ) -> Result<Value> {
+    let clipped = clip_callback_toast(text);
     telegram_api_post(
         &telegram.bot_token,
         "answerCallbackQuery",
         &json!({
             "callback_query_id": callback_query_id,
-            "text": text,
+            "text": clipped,
             "show_alert": false
         }),
         timeout,

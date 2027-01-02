@@ -5511,6 +5511,8 @@ pub(crate) struct SettledQuestion {
     pub(crate) question_id: String,
     /// The recorded answer (`None` when expired or not recorded yet).
     pub(crate) answer: Option<String>,
+    pub(crate) options: Vec<String>,
+    pub(crate) multi_select: bool,
     pub(crate) pc_won: bool,
     pub(crate) expired: bool,
     pub(crate) poll_message_id: Option<i64>,
@@ -5527,7 +5529,8 @@ pub(crate) fn settled_unfinalized_questions(
 ) -> Result<Vec<SettledQuestion>> {
     let now_sql = to_sql_i64(now)?;
     let mut stmt = conn.prepare(
-        "SELECT question_id, answer, pc_won_at IS NOT NULL, expires_at, poll_message_id
+        "SELECT question_id, answer, options_json, COALESCE(multi_select, 0) != 0,
+                pc_won_at IS NOT NULL, expires_at, poll_message_id
          FROM pending_questions
          WHERE finalized_at IS NULL
            AND created_at >= ?2
@@ -5551,15 +5554,19 @@ pub(crate) fn settled_unfinalized_questions(
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, Option<String>>(1)?,
-                    row.get::<_, bool>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, bool>(3)?,
+                    row.get::<_, bool>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
                 ))
             },
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut settled = Vec::new();
-    for (question_id, answer, pc_won, expires_at, poll_message_id) in rows {
+    for (question_id, answer, options_json, multi_select, pc_won, expires_at, poll_message_id) in
+        rows
+    {
         // The question's OWN buttons. A batch's「提交已答的」/ reminder
         // messages hang on its anchor row but belong to the whole batch
         // (Sol v0.2.21 r3): `settled_batch_messages` closes them once EVERY
@@ -5583,9 +5590,15 @@ pub(crate) fn settled_unfinalized_questions(
         let expired = answer.as_deref() == Some(QUESTION_EXPIRED)
             || (answer.is_none()
                 && timestamp_to_millis(now) > timestamp_to_millis(from_sql_i64(expires_at)?));
+        let options = options_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+            .unwrap_or_default();
         settled.push(SettledQuestion {
             question_id,
             answer: answer.filter(|a| a != QUESTION_EXPIRED),
+            options,
+            multi_select,
             pc_won,
             expired,
             poll_message_id,
